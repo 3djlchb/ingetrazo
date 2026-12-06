@@ -233,3 +233,39 @@ def test_the_release_builds_no_snap_under_the_official_name():
     jobs = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", wf, re.M)
     assert "snap" not in jobs, jobs
     assert "snapcraft" not in wf.split("# 3djlchb edition: no Snap job")[0]
+
+
+def test_the_windows_taskbar_id_is_the_editions():
+    # Windows groups the taskbar button and its recent files by this id:
+    # with the official one, the two builds would share one button and one
+    # list. The app (core/windows_recent.py) and the installer agree on it.
+    from core import windows_recent
+    assert windows_recent.APP_ID == edition.WINDOWS_APP_ID
+    assert edition.WINDOWS_APP_ID != "IngeTrazo.IngeTrazo"
+    iss = _iss()
+    assert f'#define MyAppUserModelID "{edition.WINDOWS_APP_ID}"' in iss
+    assert '"IngeTrazo.IngeTrazo"' not in iss
+
+
+def test_the_igz_thumbnail_handler_is_the_editions():
+    # Installed beside the official build, one CLSID for both would leave
+    # the thumbnails to whichever was installed last, and removing either
+    # would unregister them for the other. Its own CLSID, in the DLL's
+    # source and in the installer, hung on the edition's own ProgID.
+    official = "78547A98-072B-4C96-98A2-EFE80F7C48FA"
+    clsid = edition.WINDOWS_THUMBNAIL_CLSID
+    assert clsid.upper() != official
+    iss = _iss()
+    assert official not in iss and clsid in iss
+    cpp = (ROOT / "installer" / "thumbnail" / "thumbnail_provider.cpp").read_text(
+        encoding="utf-8")
+    assert "0x" + clsid.split("-")[0].lower() + "," in cpp
+    assert "0x78547a98" not in cpp
+
+
+def test_the_installer_touches_no_official_registry_key():
+    # «Software\Classes\IngeTrazo.*» is the official build's: neither the
+    # [Registry] lines nor the [Code] section may write, read or delete it.
+    iss = _iss()
+    assert not re.search(r"Classes\\IngeTrazo\.", iss), \
+        re.findall(r".*Classes\\IngeTrazo\..*", iss)

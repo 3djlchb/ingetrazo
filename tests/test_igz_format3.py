@@ -109,6 +109,48 @@ def test_the_texture_travels_with_a_binary_mesh(tmp_path, binary):
     assert len(slab.hole_loops) == 1             # the nested hole was dropped
 
 
+@pytest.mark.parametrize("attrs", [
+    {"color": [1, 0, 0], "mat": "Rojo"},
+    {"color": [1.0, 0.0, 0.0], "mat": "Rojo"},        # not the first: 1 vs 1.0
+    {"color": [-0.0, 0.0, 0.5], "back": True},
+    {"color": [0.0, 0.0, 0.5], "back": True},           # nor this: -0.0
+    {"hidden": True, "opacity": 1.0},
+    {"hidden": True, "opacity": 1},
+    {"texture": {"sw": 1.0, "path": "/x.png", "sh": 2.0}, "mat": "M"},
+    {"mat": "M", "texture": {"path": "/x.png", "sh": 2.0, "sw": 1.0}},
+    {"ifc": {"class": "IfcWall", "name": "W1"}, "layer": "Muros"},
+    {"back": {"color": [0.2, 0.3, 0.4], "texture": None}},
+    {"mat": "Ñandú ✓", "layer": "Ejes"},
+])
+def test_the_attribute_table_key_is_the_sorted_compact_json(attrs):
+    """Equal entries share a table slot by their key-sorted compact JSON
+    text — what json.dumps(sort_keys=True, separators=(",", ":")) gives,
+    which tells 1 from 1.0 and -0.0 from 0.0 and ignores key order."""
+    assert igz._attrs_key(attrs) == json.dumps(
+        attrs, sort_keys=True, separators=(",", ":"))
+
+
+def test_face_attrs_json_reads_every_kind_of_attribute():
+    from types import SimpleNamespace
+    attrs = {"color": (0.1, 0.2, 0.3), "texture": {"path": "/t.png"},
+             "layer": "Muros", "ifc": {"class": "IfcWall"}, "opacity": 0.5,
+             "hidden": 1, "mat": "Ladrillo",
+             "back": {"color": [0.5, 0.5, 0.5], "texture": {"path": "/b.png"}},
+             "selected": True}                        # not a stored attribute
+    entry = igz._face_attrs_json(SimpleNamespace(attrs=attrs))
+    assert entry == {"color": [0.1, 0.2, 0.3], "texture": {"path": "/t.png"},
+                     "layer": "Muros", "ifc": {"class": "IfcWall"},
+                     "opacity": 0.5, "hidden": True, "mat": "Ladrillo",
+                     "back": {"color": [0.5, 0.5, 0.5],
+                              "texture": {"path": "/b.png"}}}
+    assert entry["texture"] is not attrs["texture"]     # copies, not shares
+    assert entry["back"]["texture"] is not attrs["back"]["texture"]
+    assert igz._face_attrs_json(SimpleNamespace(attrs={"back": True,
+                                                       "mat": ""})) == \
+        {"back": True}
+    assert igz._face_attrs_json(SimpleNamespace()) == {}
+
+
 def test_faces_sharing_attributes_do_not_share_the_dicts(tmp_path, binary):
     scene = Scene()
     for i in range(3):
@@ -120,11 +162,55 @@ def test_faces_sharing_attributes_do_not_share_the_dicts(tmp_path, binary):
     assert texs[1]["sw"] == 1.0                   # …leaves the others alone
 
 
+@pytest.mark.parametrize("vertex_count, traversal, first_use, indices", [
+    (0, [], [], []),
+    (7, [], [], []),
+    (7, [6, 1, 6, 4, 1, 4, 6, 4], [6, 1, 4], [0, 1, 0, 2, 1, 2, 0, 2]),
+    (100, [99, 5, 99, 5, 0], [99, 5, 0], [0, 1, 0, 1, 2]),
+])
+def test_deferred_geometry_indices_keep_first_use_order(vertex_count, traversal,
+                                                        first_use, indices):
+    import numpy as np
+
+    order, index = igz._plan_vertex_indices(np.asarray(traversal, np.int32), vertex_count)
+
+    assert order.tolist() == first_use
+    assert index.dtype == np.int32 and index.tolist() == indices
+
+
 def test_two_saves_are_byte_identical(tmp_path, binary):
     scene = _scene(tmp_path)
     igz.save_scene(scene, tmp_path / "a.igz")
     igz.save_scene(scene, tmp_path / "b.igz")
     assert (tmp_path / "a.igz").read_bytes() == (tmp_path / "b.igz").read_bytes()
+
+
+def test_shared_color_values_keep_number_types_and_edits(tmp_path, binary):
+    scene = Scene()
+    red, zero, blue = 1.0, 0.0, 0.5
+    colors = [[red, zero, blue], [red, zero, blue],
+              [red, -0.0, blue], [1, zero, blue]]
+    faces = []
+    for i, color in enumerate(colors):
+        x = 2 * i
+        face = scene.mesh.add_face([V(x, 0, 0), V(x + 1, 0, 0), V(x, 1, 0)])
+        face.attrs.update(color=color, mat="Ladrillo")
+        faces.append(face)
+
+    path = tmp_path / "colors.igz"
+
+    def saved_colors():
+        igz.save_scene(scene, path)
+        with zipfile.ZipFile(path) as zf:
+            meta = json.loads(zf.read("document.json"))["scene"]["geom"]
+            arrays = igz._geometry_arrays(meta, zf.read(meta["member"]))
+        return (json.dumps([a["color"] for a in meta["face_attrs"]]),
+                arrays["face_attr"].tolist())
+
+    table = "[[1.0, 0.0, 0.5], [1.0, -0.0, 0.5], [1, 0.0, 0.5]]"
+    assert saved_colors() == (table, [0, 0, 1, 2])
+    faces[1].attrs["color"][1] = -0.0
+    assert saved_colors() == (table, [0, 1, 1, 2])
 
 
 def test_a_small_document_is_not_binary(tmp_path):

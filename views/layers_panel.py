@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
 from core import layers as L
 from core.i18n import tr
 from core.outliner import natural_key  # noqa: F401 — the Browser's too
+from views.icons import mark_pixmap
 from views.outliner import node_icon
 from views.side_tree import SideTree, StayOpenMenu, _HeaderButton
 
@@ -75,8 +76,7 @@ def _pencil_icon(on: bool) -> QIcon:
     from views.icons import pencil_glyph
     from views.theme import accent_color
     ink = QApplication.palette().text().color()
-    pm = QPixmap(18, 18)
-    pm.fill(Qt.transparent)
+    pm = mark_pixmap(18)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     # The glyph's 16.5-unit box in the 48 canvas onto the 18 px cell.
@@ -114,8 +114,7 @@ def printer_icon(on: bool) -> QIcon:
     ink = QColor(QApplication.palette().text().color())
     if not on:
         ink.setAlpha(110)
-    pm = QPixmap(18, 18)
-    pm.fill(Qt.transparent)
+    pm = mark_pixmap(18)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     pen = QPen(ink, 1.2)
@@ -134,15 +133,62 @@ def printer_icon(on: bool) -> QIcon:
     return QIcon(pm)
 
 
-def swatch_icon(rgb) -> QIcon:
-    pm = QPixmap(18, 18)
-    pm.fill(Qt.transparent)
+def swatch_icon(rgba) -> QIcon:
+    """A layer colour swatch.
+
+    Opaque colours keep the plain 0.5.11 tile. A translucent colour is
+    split diagonally: opaque below the diagonal, its real alpha over a
+    checkerboard above it. This makes colour alpha visible without
+    confusing it with the separate layer-opacity column.
+    """
+    rgb = tuple(rgba[:3])
+    alpha = (min(1.0, max(0.0, float(rgba[3])))
+             if len(rgba) > 3 else 1.0)
+    pm = mark_pixmap(18)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     from PySide6.QtWidgets import QApplication
-    p.setPen(QPen(QApplication.palette().text().color(), 1.0))
-    p.setBrush(QColor.fromRgbF(*rgb[:3]))
-    p.drawRoundedRect(QRectF(2.5, 3.5, 13, 11), 2, 2)
+    ink = QApplication.palette().text().color()
+    box = QRectF(2.5, 3.5, 13, 11)
+    if alpha >= 0.99995:
+        p.setPen(QPen(ink, 1.0))
+        p.setBrush(QColor.fromRgbF(*rgb))
+        p.drawRoundedRect(box, 2, 2)
+        p.end()
+        return QIcon(pm)
+
+    from PySide6.QtGui import QPainterPath
+    rounded = QPainterPath()
+    rounded.addRoundedRect(box, 2, 2)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor.fromRgbF(*rgb))
+    p.drawPath(rounded)                         # opaque lower-right half
+
+    translucent = QPainterPath()
+    translucent.moveTo(box.topLeft())
+    translucent.lineTo(box.topRight())
+    translucent.lineTo(box.bottomLeft())
+    translucent.closeSubpath()
+    p.setClipPath(rounded.intersected(translucent))
+    p.fillRect(box, QColor(255, 255, 255))
+    cell = 3.0
+    dark = QColor(190, 190, 190)
+    y = box.top()
+    row = 0
+    while y < box.bottom():
+        x = box.left() + (cell if row % 2 else 0.0)
+        while x < box.right():
+            p.fillRect(QRectF(x, y, min(cell, box.right() - x),
+                              min(cell, box.bottom() - y)), dark)
+            x += 2 * cell
+        y += cell
+        row += 1
+    p.fillRect(box, QColor.fromRgbF(*rgb, alpha))
+    p.setClipping(False)
+    p.setPen(QPen(ink, 1.0))
+    p.setBrush(Qt.NoBrush)
+    p.drawLine(box.bottomLeft(), box.topRight())
+    p.drawRoundedRect(box, 2, 2)
     p.end()
     return QIcon(pm)
 
@@ -170,7 +216,7 @@ def layer_swatch(ly) -> QIcon:
     crossed by a red slash from the top-left corner to the bottom-right —
     the usual «none» mark."""
     if ly is None or ly.color is not None or ly.name != L.DEFAULT_LAYER:
-        return swatch_icon(L.layer_color(ly))
+        return swatch_icon(L.layer_rgba(ly))
     return none_swatch()
 
 
@@ -180,8 +226,7 @@ def none_swatch() -> QIcon:
     from PySide6.QtGui import QPainterPath
     from PySide6.QtWidgets import QApplication
     pal = QApplication.palette()
-    pm = QPixmap(18, 18)
-    pm.fill(Qt.transparent)
+    pm = mark_pixmap(18)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     box = QRectF(2.5, 3.5, 13, 11)
@@ -329,12 +374,8 @@ def hatch_icon(key, ground=None, ink=None, angle: float = 0.0,
         return none_swatch()
     from PySide6.QtGui import QPainterPath
     from views.hatch_paint import paint_hatch
-    app = QApplication.instance()
-    dpr = app.devicePixelRatio() if app is not None else 1.0
     pal = QApplication.palette()
-    pm = QPixmap(int(18 * dpr), int(18 * dpr))
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.transparent)
+    pm = mark_pixmap(18)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     box = QPainterPath()
@@ -2186,12 +2227,14 @@ class LineTypeDialog(QDialog):
         grid.addWidget(self.name_edit, 0, 1, 1, 2)
         # 3. Pieces, typed or added.
         grid.addWidget(caption(tr("Pieces (mm)")), 1, 0)
+        # ``[]``: a continuous line of its own (#1465) — empty pieces.
         self.pattern_edit = QLineEdit(
-            ", ".join(f"{v:g}" for v in (pattern or (6.0, -1.5, 0.0, -1.5))),
+            ", ".join(f"{v:g}" for v in (
+                pattern if pattern is not None else (6.0, -1.5, 0.0, -1.5))),
             self)
         self.pattern_edit.setToolTip(tr(
             "Millimetres on paper, separated by commas: a dash (6), a gap "
-            "(-1.5), a dot (0)"))
+            "(-1.5), a dot (0). Empty or with no gap: a continuous line"))
         grid.addWidget(self.pattern_edit, 1, 1, 1, 2)
         quick = QHBoxLayout()
         quick.setSpacing(4)
@@ -2204,10 +2247,15 @@ class LineTypeDialog(QDialog):
             b.setStyleSheet(css)
             b.clicked.connect(lambda _c=False, v=value: self._append(v))
             quick.addWidget(b)
-        clear = QPushButton(tr("Clear"), self)
-        clear.setStyleSheet(css)
-        clear.clicked.connect(lambda: self.pattern_edit.setText(""))
-        quick.addWidget(clear)
+        # Empty pieces are a continuous line (#1465): the button that
+        # empties them says so — and starts a new pattern all the same.
+        self.continuous_button = QPushButton(tr("Continuous"), self)
+        self.continuous_button.setStyleSheet(css)
+        self.continuous_button.setToolTip(tr(
+            "A continuous line, with no gaps (empties the pieces)"))
+        self.continuous_button.clicked.connect(
+            lambda: self.pattern_edit.setText(""))
+        quick.addWidget(self.continuous_button)
         quick.addStretch(1)
         grid.addLayout(quick, 2, 1, 1, 2)
         # 4. Words along it.
@@ -2338,7 +2386,7 @@ class LineTypeDialog(QDialog):
                 ";", ",").split(",") if v.strip()]
         except ValueError:
             return None
-        return L.clean_pattern(nums)
+        return L.clean_pattern(nums, continuous=True)
 
     def result_text(self) -> tuple:
         """The words to write along the line and their height (mm); an
@@ -2350,10 +2398,17 @@ class LineTypeDialog(QDialog):
         pattern = self.result_pattern()
         ok = pattern is not None and bool(self.name())
         self.buttons.button(QDialogButtonBox.Ok).setEnabled(ok)
-        self.problem.setText("" if pattern is not None else tr(
-            "Use dashes and gaps: at least one piece drawn (≥ 0) and one gap "
-            "(< 0)"))
-        self.problem.setVisible(pattern is None)
+        # Under the line: what is wrong in red, or that it is continuous.
+        if pattern is None:
+            note, ink = tr("Numbers in mm separated by commas, with at least "
+                           "one piece drawn (≥ 0)"), "#c0392b"
+        elif not pattern:
+            note, ink = tr("A continuous line, with no gaps"), "palette(mid)"
+        else:
+            note, ink = "", "#c0392b"
+        self.problem.setText(note)
+        self.problem.setStyleSheet(f"font-size: 8pt; color: {ink};")
+        self.problem.setVisible(bool(note))
         w, h = self.PREVIEW
         dpr = self.devicePixelRatioF()
         px = QPixmap(int(w * dpr), int(h * dpr))
@@ -2612,6 +2667,27 @@ class _LayerTree(SideTree):
     #: shortcut.
     DELETE_KEY = True
 
+    def editing(self) -> bool:
+        return self.state() == QAbstractItemView.EditingState
+
+    def closeEditor(self, editor, hint) -> None:     # noqa: N802 — Qt override
+        super().closeEditor(editor, hint)
+        # On the next turn: Tab has opened the next name's editor by now.
+        QTimer.singleShot(0, self._panel, self._panel._refresh_waited)
+
+    def finish_editing(self) -> None:
+        """Take the name being typed and close its editor: the action that
+        follows rebuilds the rows at once (a button or a header click does
+        not always move the focus)."""
+        if not self.editing():
+            return
+        for editor in self.viewport().findChildren(
+                QLineEdit, options=Qt.FindDirectChildrenOnly):
+            if not editor.isHidden():
+                self.commitData(editor)
+                self.closeEditor(editor, QStyledItemDelegate.NoHint)
+        self._panel._just_made = None
+
     def target_folder(self, pos) -> str | None:
         """The folder a drop at `pos` (viewport coordinates) files into."""
         item = self.itemAt(pos)
@@ -2678,6 +2754,10 @@ class LayersPanel(QWidget):
         self._window = window
         self._updating = False
         self._told_outline = None
+        #: What an open name editor holds back — ``"rebuild"`` or
+        #: ``"check"`` — and the rows renamed since the last rebuild.
+        self._waiting: str | None = None
+        self._renamed: dict[tuple, str] = {}
         self._collapsed: set[str] = set()
         self._counts: dict[str, int] = {}
         self._counted_version = None
@@ -2859,7 +2939,7 @@ class LayersPanel(QWidget):
 
         self._count_timer = QTimer(self)
         self._count_timer.setSingleShot(True)
-        self._count_timer.timeout.connect(self.update_counts)
+        self._count_timer.timeout.connect(self._counts_when_still)
         # Back in the drawing, the rows picked here let go: a highlighted
         # row left behind reads as a layer still being worked on.
         QApplication.instance().focusChanged.connect(self._on_focus_changed)
@@ -2911,15 +2991,20 @@ class LayersPanel(QWidget):
             self._retheming = False
 
     def retheme(self) -> None:
-        from views.icons import tool_icon
         self._header_icons()
+        self._bar_icons()
+        self.refresh()
+
+    def _bar_icons(self) -> None:
+        """The buttons above the list, drawn in the palette's ink and the
+        accent: again after a theme or an accent change."""
+        from views.icons import tool_icon
         self.add_layer_btn.setIcon(add_icon(KIND_LAYER))
         self.add_folder_btn.setIcon(add_icon(KIND_FOLDER))
         self.color_by_layer.setIcon(tool_icon("layers_colour"))
         self.more_btn.setIcon(tool_icon("layers_templates"))
         self._show_filter_state()
         self._update_expand_button()
-        self.refresh()
 
     @staticmethod
     def _tool_button(icon, tip: str, slot) -> QToolButton:
@@ -2942,6 +3027,11 @@ class LayersPanel(QWidget):
         """Rebuild the tree from the document, keeping the selection, the
         folded folders and the filter; the counts follow a moment later
         (one walk of the model, not one per edit)."""
+        if self.tree.editing():
+            self._waiting = "rebuild"       # never under an open name editor
+            return
+        self._waiting = None
+        self._renamed.clear()
         # This rebuild covers whatever the deferred one was waiting for.
         timer = getattr(self, "_refresh_timer", None)
         if timer is not None and timer.isActive():
@@ -3029,8 +3119,12 @@ class LayersPanel(QWidget):
 
     def refresh_icons(self) -> None:
         """Repaint the marks drawn in the palette's ink and accent after the
-        theme or accent changes: the header's and every row's (#1086)."""
+        theme or accent changes: the bar's buttons, the header's and every
+        row's (#1086). Without the bar, a new accent left «Add layer», «Add
+        folder», «Colour by layer» and «Templates» in the old one until the
+        app was opened again."""
         from views.layers_toolbar import isolate_icon
+        self._bar_icons()
         hi = self.tree.headerItem()
         hi.setIcon(COL_ACTIVE, _pencil_icon(True))
         hi.setIcon(COL_EYE, node_icon("eye"))
@@ -3062,6 +3156,7 @@ class LayersPanel(QWidget):
         """Eye or padlock header: every layer shown or hidden, locked or
         unlocked (all of them hidden or locked → all back). Any other
         header: sort by it, twice to turn the order."""
+        self.tree.finish_editing()
         scene = self._scene()
         names = [ly.name for ly in scene.layers]
         if col == COL_EYE:
@@ -3316,6 +3411,12 @@ class LayersPanel(QWidget):
         item.setText(COL_COUNT, str(n))
         item.setData(COL_COUNT, Qt.UserRole + 1, n)
         item.setTextAlignment(COL_COUNT, Qt.AlignRight | Qt.AlignVCenter)
+
+    def _counts_when_still(self) -> None:
+        from views.viewport import wait_for_still_view
+        if wait_for_still_view(getattr(self._window, "viewport", None),
+                               self._count_timer):
+            self.update_counts()
 
     def update_counts(self) -> None:
         """How many entities carry each layer — faces, edges, objects and
@@ -3707,14 +3808,14 @@ class LayersPanel(QWidget):
         being edited, renamed, its layers following — and give it to the
         layers ``names``. Returns its key, or ``None`` for a pattern that
         cannot be drawn."""
-        pattern = L.clean_pattern(pattern)
+        pattern = L.clean_pattern(pattern, continuous=True)
         name = (name or "").strip()[:64]
         if pattern is None or not name:
             return None
         scene = self._scene()
         own = dict(getattr(scene, "line_types", None) or {})
         drawn, spec = L.with_text(pattern, text, text_size)
-        drawn = L.clean_pattern(drawn)
+        drawn = L.clean_pattern(drawn, continuous=True)
         if drawn is None:
             return None
         if replaces and replaces != name:
@@ -3744,14 +3845,55 @@ class LayersPanel(QWidget):
             self.add_line_type(dlg.name(), dlg.result_pattern(), names,
                                words, size, color=dlg.result_color())
 
+    def free_line_type_name(self, base: str) -> str:
+        """``base`` with the first number after it that no line type of
+        the document has: «Continuous 2», «Continuous 3»…"""
+        own = getattr(self._scene(), "line_types", None) or {}
+        base = (base or tr("My line")).strip()[:60]
+        n = 2
+        while f"{base} {n}" in own:
+            n += 1
+        return f"{base} {n}"
+
+    def duplicate_line_type(self, key, names=()) -> None:
+        """«Duplicate…» on any line type, built-in or the document's own:
+        the editor with a copy filled in under a free name, so two layers
+        can have the same line in colours of their own — a continuous line
+        black on one, blue on the other (#1465). On OK the copy is kept and
+        given to the layers ``names``."""
+        scene = self._scene()
+        if key in L.LINETYPES:
+            label = tr(dict(self.LINETYPE_LABELS).get(key, "Continuous"))
+            pieces, words, size = (list(L.file_dashes(L.LINETYPES[key])),
+                                   "", 2.5)
+        else:
+            name = str(key)[len(L.CUSTOM_LINETYPE):]
+            entry = (getattr(scene, "line_types", None) or {}).get(name)
+            if not isinstance(entry, dict):
+                return
+            label = name
+            pieces = entry.get("pieces")
+            if pieces is None:
+                pieces = entry.get("pattern") or []
+            words, size = entry.get("text", ""), entry.get("text_size", 2.5)
+        dlg = LineTypeDialog(self, name=self.free_line_type_name(label),
+                             pattern=list(pieces), text=words, text_size=size,
+                             color=L.linetype_color(key, scene))
+        if dlg.exec() and dlg.result_pattern() is not None:
+            words, size = dlg.result_text()
+            self.add_line_type(dlg.name(), dlg.result_pattern(), names,
+                               words, size, color=dlg.result_color())
+
     def edit_line_type(self, name: str) -> None:
         """«Edit…» on one of the document's line types: the editor with it
         filled in; on OK, it changes (and its layers with it)."""
         entry = (getattr(self._scene(), "line_types", None) or {}).get(name)
         if not isinstance(entry, dict):
             return
+        pieces = entry.get("pieces")
         dlg = LineTypeDialog(self, name=name,
-                             pattern=entry.get("pieces") or entry["pattern"],
+                             pattern=pieces if pieces is not None
+                             else entry.get("pattern") or [],
                              text=entry.get("text", ""),
                              text_size=entry.get("text_size", 2.5),
                              editing=True, color=entry.get("color"))
@@ -4246,21 +4388,35 @@ class LayersPanel(QWidget):
         layers = [scene.layer(n) for n in names if scene.layer(n)]
         if not layers:
             return
-        color = get_color(QColor.fromRgbF(*L.layer_color(layers[0])), self,
-                          tr("Layer colour"))
+        from PySide6.QtWidgets import QColorDialog
+        color = get_color(
+            QColor.fromRgbF(*L.layer_rgba(layers[0])), self,
+            tr("Layer colour"),
+            options=QColorDialog.ColorDialogOption.ShowAlphaChannel)
         if not color.isValid():
             return
-        self.set_color(names, (color.redF(), color.greenF(), color.blueF()))
+        self.set_color(names, (color.redF(), color.greenF(), color.blueF(),
+                               color.alphaF()))
 
-    def set_color(self, names, rgb) -> None:
-        """The colour of the layers ``names`` (``None``: automatic)."""
+    def set_color(self, names, rgba) -> None:
+        """The colour of the layers ``names`` (``None``: automatic).
+
+        Opaque picks stay RGB on disk for compact backwards compatibility;
+        only an actually translucent pick carries the optional alpha.
+        """
         names = [names] if isinstance(names, str) else list(names)
         scene = self._scene()
+        color = None
+        if rgba:
+            values = tuple(min(1.0, max(0.0, float(c))) for c in rgba[:4])
+            if len(values) >= 3:
+                color = values[:3]
+                if len(values) > 3 and values[3] < 0.99995:
+                    color += (values[3],)
         for name in names:
             ly = scene.layer(name)
             if ly is not None:
-                ly.color = (tuple(float(c) for c in rgb[:3]) if rgb
-                            else None)
+                ly.color = color
         self._dirty_paint()
         self._touch()
 
@@ -4303,7 +4459,9 @@ class LayersPanel(QWidget):
     def _on_item_changed(self, item, column) -> None:
         if self._updating or column != COL_NAME:
             return
-        kind, old = self._key(item)
+        kind, old = key = self._key(item)
+        # Renamed already, the rebuild still waiting (Tab, then back).
+        old = self._renamed.get(key, old)
         new = item.text(COL_NAME).strip()
         scene = self._scene()
         if new and new != old and self._just_made == (kind, old):
@@ -4313,9 +4471,11 @@ class LayersPanel(QWidget):
                 if old in self._collapsed:
                     self._collapsed.discard(old)
                     self._collapsed.add(new)
-                L.rename_folder(scene, old, new)
+                done = L.rename_folder(scene, old, new)
             else:
-                L.rename_layer(scene, old, new)
+                done = L.rename_layer(scene, old, new)
+            if done:
+                self._renamed[key] = new
         QTimer.singleShot(0, self._touch)       # not while the editor closes
 
     #: QSettings key of «New layers start hidden in the existing scenes».
@@ -4348,6 +4508,7 @@ class LayersPanel(QWidget):
     def add_layer(self, folder: str | None = None, edit: bool = True) -> str:
         """A new layer — inside the selected folder, or ``folder`` — with
         its name open for typing. Returns its name."""
+        self.tree.finish_editing()
         scene = self._scene()
         folder = folder or self._selected_folder()
         name = L.unique_name([ly.name for ly in scene.layers], tr("Layer"))
@@ -4362,6 +4523,7 @@ class LayersPanel(QWidget):
     def add_folder(self, parent: str | None = None, edit: bool = True) -> str:
         """A new folder — inside the selected folder, or ``parent`` — with
         its name open for typing. Returns its name."""
+        self.tree.finish_editing()
         scene = self._scene()
         parent = parent or self._selected_folder()
         name = L.add_folder(scene, tr("Folder"), parent)
@@ -4909,7 +5071,9 @@ class LayersPanel(QWidget):
                 pick=lambda k=key: self._line_picked(menu, names, k),
                 colour=L.linetype_color(key, self._scene()),
                 actions=((tr("Colour…"),
-                          lambda k=key: self.ask_linetype_colour(k)),)))
+                          lambda k=key: self.ask_linetype_colour(k)),
+                         (tr("Duplicate…"),
+                          lambda k=key: self.duplicate_line_type(k, names)))))
             menu.addAction(a)
         scene = self._scene()
 
@@ -4946,9 +5110,13 @@ class LayersPanel(QWidget):
                               lambda n=name: self.edit_line_type(n)),
                              (tr("Colour…"),
                               lambda k=key: self.ask_linetype_colour(k)),
+                             (tr("Duplicate…"),
+                              lambda k=key: self.duplicate_line_type(
+                                  k, names)),
                              (tr("Delete"),
                               lambda n=name: self.delete_line_type(n)))))
-                a.setToolTip(tr("Right-click to edit, colour or delete it"))
+                a.setToolTip(tr("Right-click to edit, colour, duplicate or "
+                                "delete it"))
                 menu.addAction(a)
         if picker:
             self._line_panel_parts(menu, names, own, kept, closing)
@@ -5245,7 +5413,8 @@ class LayersPanel(QWidget):
         rows are rebuilt on the next turn instead, a burst of changes
         paying one rebuild. A window not shown yet (scripts, tests)
         refreshes at once, as before."""
-        if self.tree.state() == QAbstractItemView.EditingState:
+        if self.tree.editing():
+            self._waiting = self._waiting or "check"
             return                          # never under an open name editor
         if self._window.isVisible() and not self.isVisible():
             self._stale = True
@@ -5263,6 +5432,9 @@ class LayersPanel(QWidget):
         change of the model, the counts — the filter too: «Selection» shows
         the layers of what is picked — when the rows are what they were;
         otherwise the tree is rebuilt."""
+        if self.tree.editing():
+            self._waiting = self._waiting or "check"
+            return
         if (self._signature() == getattr(self, "_drawn_signature", None)
                 and self.tree.topLevelItemCount()):
             self._mark_selection()
@@ -5271,6 +5443,16 @@ class LayersPanel(QWidget):
                 self._count_timer.start(300)
             return
         self.refresh()
+
+    def _refresh_waited(self) -> None:
+        """The name editor closed: what it held back."""
+        if self._waiting is None or self.tree.editing():
+            return
+        what, self._waiting = self._waiting, None
+        if what == "rebuild":
+            self.refresh()
+        else:
+            self.on_scene_changed()
 
     def _signature(self) -> tuple:
         return (layers_signature(self._scene()), tuple(self._isolated))

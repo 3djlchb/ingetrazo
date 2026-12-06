@@ -1784,7 +1784,9 @@ def _load_structured(scene, dae: _Dae, root, tick) -> None:
                     continue
             for e in src.edges:
                 try:
-                    dst.add_edge(e.a, e.b).soft = e.soft
+                    ne = dst.add_edge(e.a, e.b)
+                    ne.soft = e.soft
+                    ne.layer = e.layer
                 except Exception:  # noqa: BLE001
                     continue
             continue
@@ -2076,7 +2078,7 @@ def _load_dae_inner(scene, path, progress=None):
         tick(1.0, "Done")
         return offset
 
-    # A top-level node is the model itself (SketchUp's "SketchUp" root, a
+    # A top-level node is the model itself (a .skp exporter's named root, a
     # bare exporter's only node): its own geometry is the loose mesh. The
     # nodes nested in it are the model's groups and import as Groups,
     # nested as the file nests them (_node_group).

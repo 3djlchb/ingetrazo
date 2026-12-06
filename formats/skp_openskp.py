@@ -33,14 +33,69 @@ later refinement). Both joins are guarded, so PyPI 0.2.0 still imports (uncolour
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextvars import ContextVar
 from pathlib import Path
 
 from PySide6.QtGui import QMatrix4x4, QVector3D
 
 from core.texture import fit_uv_affine, projection_basis
+from formats.skp_consumption import SoftSegments
+from formats.skp_coordinates import PointRows as _PointRows
 
 _INCH = 0.0254          # .skp internal unit → metres
 _MAX_DEPTH = 32         # guard against pathological instance nesting
+# How many objects, in the whole model, the copies of definitions shared
+# INSIDE a component may add when they are kept as its children instead of
+# being flattened into it. Outer levels are kept first; a part repeated
+# beyond what is left flattens into what holds it, as before.
+_NESTED_KEEP_BUDGET = 1500
+
+_GEOMETRY_CACHE_BYTES = 64 * 1024 * 1024
+_geometry_cache = ContextVar("skp_geometry_cache", default=None)
+
+
+class _GeometryCache:
+    """Bound adapter-owned derived geometry for one adaptation.
+
+    Eviction drops only our cached reference; callers currently reading the
+    geometry keep their local references. Raw definition geometry is untouched.
+    """
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.entries = OrderedDict()
+        self.size = 0
+
+    def remember(self, definition, attribute, value, size):
+        key = (id(definition), attribute)
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.size -= previous[3]
+        self.entries[key] = (definition, attribute, value, size)
+        self.size += size
+        while self.size > self.limit:
+            self._evict()
+
+    def _evict(self):
+        _key, (definition, attribute, value, size) = self.entries.popitem(last=False)
+        self.size -= size
+        if getattr(definition, attribute, None) is value:
+            delattr(definition, attribute)
+
+    def clear(self):
+        while self.entries:
+            self._evict()
+
+
+def _remember_geometry(definition, attribute, value, size):
+    try:
+        setattr(definition, attribute, value)
+    except AttributeError:  # __slots__ definition: skip the cache
+        return
+    cache = _geometry_cache.get()
+    if cache is not None:
+        cache.remember(definition, attribute, value, size)
 
 
 def _ring_raw(defn, loop):
@@ -243,6 +298,42 @@ from core.texture import hls_to_rgb as _hls_to_rgb  # noqa: E402,F401
 from core.texture import rgb_to_hls as _rgb_to_hls  # noqa: E402,F401
 
 
+# Keep only compressed results, not source images or full-resolution arrays.
+# Imports may run in workers; protect accounting, not the expensive transform.
+from collections import OrderedDict  # noqa: E402
+from threading import Lock  # noqa: E402
+
+_COLORIZE_CACHE_LIMIT = 32 * 1024 * 1024
+_colorize_cache = OrderedDict()
+_colorize_cache_lock = Lock()
+
+
+def _cached_colorize(data, color, ctype):
+    """Reuse exact colourized bytes across materials and repeated imports."""
+    import hashlib
+
+    try:
+        key = (hashlib.sha256(data).digest(), tuple(color[:3]), ctype)
+        with _colorize_cache_lock:
+            cached = _colorize_cache.get(key)
+            if cached is not None:
+                _colorize_cache.move_to_end(key)
+                return cached
+    except (TypeError, ValueError):
+        return _colorize_image(data, color, ctype)
+    result = _colorize_image(data, color, ctype)
+    # The transform returns its input on failure. Retrying must remain possible.
+    if result is not data and len(result) <= _COLORIZE_CACHE_LIMIT:
+        with _colorize_cache_lock:
+            _colorize_cache[key] = result
+            _colorize_cache.move_to_end(key)
+            size = sum(len(value) for value in _colorize_cache.values())
+            while size > _COLORIZE_CACHE_LIMIT or len(_colorize_cache) > 128:
+                _, removed = _colorize_cache.popitem(last=False)
+                size -= len(removed)
+    return result
+
+
 def _needs_tint(data, declared_rgb) -> bool:
     """Whether a colourized-flagged texture actually needs re-tinting: only
     when the declared material colour differs from the image's (alpha-
@@ -344,7 +435,7 @@ def _material_attrs(model, skp_path):
                 # guard skips materials whose declared colour already IS the
                 # image average (the legacy colourized flag is greedy —
                 # e.g. geolocation snapshots would go greyscale otherwise).
-                data = _colorize_image(
+                data = _cached_colorize(
                     data, getattr(mat, "color", (128, 128, 128)),
                     getattr(mat, "colorize_type", 0))
                 safe = f"{mid}_{safe or 'material.png'}"
@@ -510,16 +601,17 @@ def _defn_geom(defn):
         meta.append((face, s0, s1, hs))
     pos_m = np.asarray(flat, dtype=np.float64).reshape(-1, 3) * _INCH
     geom = (pos_m, flat, meta)
-    try:
-        defn._geom = geom
-    except AttributeError:          # __slots__ definition: skip the cache
-        pass
+    # Estimate Python tuple/list metadata conservatively without traversing
+    # every coordinate again. Float objects themselves belong to the source.
+    size = pos_m.nbytes + 96 * len(flat) + 256 * len(meta)
+    size += 128 * sum(len(item[3]) for item in meta)
+    _remember_geometry(defn, "_geom", geom, size)
     return geom
 
 
 def _world_points(pos_m, xform):
     """``pos_m`` (local metres) transformed by the QMatrix4x4 ``xform``, as a
-    list of ``[x, y, z]`` lists. Float32-quantized so the payload carries the
+    sequence of ``[x, y, z]`` rows. Float32-quantized so the payload carries the
     same values a ``Vertex`` will store — welding and soft-edge matching key
     on those."""
     import numpy as np
@@ -528,7 +620,7 @@ def _world_points(pos_m, xform):
     else:
         m = np.array(xform.data(), dtype=np.float64).reshape(4, 4, order="F")
         world = pos_m @ m[:3, :3].T + m[:3, 3]
-    return world.astype(np.float32).astype(np.float64).tolist()
+    return _PointRows(world.astype(np.float32))
 
 
 def _face_entry(face, wl, raw_l, s0, s1, holes_sl, attr_map,
@@ -714,14 +806,95 @@ def _face_boxes(defn):
                              count=len(meta))
         boxes = (np.minimum.reduceat(pos_m, starts, axis=0),
                  np.maximum.reduceat(pos_m, starts, axis=0))
-    try:
-        defn._face_boxes = boxes
-    except AttributeError:
-        pass
+    _remember_geometry(defn, "_face_boxes", boxes,
+                       sum(array.nbytes for array in boxes))
     return boxes
 
 
-def _rests_on_a_face(roots, by_id, quad) -> bool:
+def _image_geometry_bounds(defn):
+    """A conservative local box, without resolving any face rings.
+
+    Every resolved ring corner comes from this vertex table. Unused vertices
+    can only enlarge the box. Invalid/non-finite unused coordinates must not
+    reject valid faces: in that case leave the existing face test in charge.
+    The caller caches only six floats per definition for this image query.
+    """
+    import numpy as np
+
+    vertices = getattr(defn, "vertices", {})
+    if not vertices or not getattr(defn, "faces", None):
+        return None
+    try:
+        points = np.fromiter(
+            (c for v in vertices.values() for c in (v.x, v.y, v.z)),
+            dtype=np.float64, count=3 * len(vertices)).reshape(-1, 3)
+        points *= _INCH
+        lo, hi = points.min(axis=0), points.max(axis=0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        return None
+    return lo, hi
+
+
+def _placed_boxes(defn, by_id, cache, stack=frozenset()):
+    """What ``defn`` places, boxed: ``(children, lo, hi)`` — the placements
+    :func:`_rests_on_a_face` walks, as ``(definition, matrix)``, and each
+    one's whole subtree in ``defn``'s own frame. Built once per definition:
+    a file with thousands of cut-out images asks for each of them."""
+    import numpy as np
+    key = id(defn)
+    if key in cache:
+        return cache[key]
+    inner = stack | {key}
+    children, los, his = [], [], []
+    for ins in getattr(defn, "instances", ()):
+        child = by_id.get(getattr(ins, "ref_idx", None))
+        if child is None or getattr(child, "is_image", False) or \
+                getattr(child, "always_faces_camera", False):
+            continue
+        cm = np.array(_matrix(ins.matrix).data(),
+                      dtype=np.float64).reshape(4, 4, order="F")
+        lo, hi = np.full(3, -np.inf), np.full(3, np.inf)    # unknown: walked
+        if id(child) not in inner and len(inner) <= _MAX_DEPTH:
+            box = _subtree_box(child, by_id, cache, inner)
+            if box is None:                 # nothing below: never walked
+                continue
+            if np.isfinite(box).all() and np.isfinite(cm).all():
+                blo, bhi = box
+                corners = np.array([[x, y, z] for x in (blo[0], bhi[0])
+                                    for y in (blo[1], bhi[1])
+                                    for z in (blo[2], bhi[2])])
+                corners = corners @ cm[:3, :3].T + cm[:3, 3]
+                lo, hi = corners.min(axis=0), corners.max(axis=0)
+        children.append((child, cm))
+        los.append(lo)
+        his.append(hi)
+    found = (children, np.array(los).reshape(-1, 3),
+             np.array(his).reshape(-1, 3))
+    cache[key] = found
+    return found
+
+
+def _subtree_box(defn, by_id, cache, stack):
+    """``(lo, hi)`` of ``defn``'s faces and all it places, in its own frame;
+    ``None`` with no face at all, infinite when it cannot be told."""
+    import numpy as np
+    key = ("box", id(defn))
+    if key in cache:
+        return cache[key]
+    _children, los, his = _placed_boxes(defn, by_id, cache, stack)
+    if getattr(defn, "faces", None):
+        own = _image_geometry_bounds(defn)
+        if own is None:
+            own = (np.full(3, -np.inf), np.full(3, np.inf))
+        los, his = np.vstack([los, own[0]]), np.vstack([his, own[1]])
+    box = (los.min(axis=0), his.max(axis=0)) if len(los) else None
+    cache[key] = box
+    return box
+
+
+def _rests_on_a_face(roots, by_id, quad, cache=None) -> bool:
     """Whether the image quad ``quad`` (world ``QVector3D`` corners) lies ON
     a face of the model: parallel to it, within ``_GLUE_TOL``, with its
     centre over the face. That is a logo or a sign stuck to a surface, which
@@ -730,8 +903,12 @@ def _rests_on_a_face(roots, by_id, quad) -> bool:
 
     Walks the placement tree in NumPy: each definition's face boxes are
     tested against the image centre in that definition's own frame, and only
-    the few faces whose box holds it get the exact plane test."""
+    the few faces whose box holds it get the exact plane test. A placement
+    whose whole subtree lies elsewhere is not entered (``cache``, shared by
+    the images of one file, keeps those boxes)."""
     import numpy as np
+    if cache is None:
+        cache = {}
     q = np.array([[p.x(), p.y(), p.z()] for p in quad], dtype=np.float64)
     if len(q) < 3:
         return False
@@ -768,39 +945,140 @@ def _rests_on_a_face(roots, by_id, quad) -> bool:
                 inside = not inside
         return inside
 
+    bounds = {}
+
     def walk(defn, m, depth, stack):
         if depth > _MAX_DEPTH or id(defn) in stack:
             return False
         stack = stack | {id(defn)}
-        lo, hi = _face_boxes(defn)
-        if len(lo):
+        oid = id(defn)
+        if oid not in bounds:
+            bounds[oid] = _image_geometry_bounds(defn)
+        box = bounds[oid]
+        test_faces = True
+        if box is not None:
+            try:
+                inv = np.linalg.inv(m)
+            except np.linalg.LinAlgError:
+                # Preserve the old behavior for singular placements: an empty
+                # resolved mesh need not invert, a nonempty one still raises.
+                pass
+            else:
+                c = inv[:3, :3] @ centre + inv[:3, 3]
+                s = min(np.linalg.norm(m[:3, :3], axis=0).min(), 1.0) or 1.0
+                tol = _GLUE_TOL / s
+                lo, hi = box
+                test_faces = bool(np.all((lo - tol <= c) & (c <= hi + tol)))
+        if test_faces:
+            lo, hi = _face_boxes(defn)
+            if len(lo):
+                inv = np.linalg.inv(m)
+                c = inv[:3, :3] @ centre + inv[:3, 3]
+                # The tolerance in this frame: a scaled-down copy needs more.
+                s = min(np.linalg.norm(m[:3, :3], axis=0).min(), 1.0) or 1.0
+                tol = _GLUE_TOL / s
+                hit = np.nonzero(np.all((lo - tol <= c) & (c <= hi + tol),
+                                        axis=1))[0]
+                if len(hit):
+                    pos_m, _raw, meta = _defn_geom(defn)
+                    for k in hit:
+                        _f, s0, s1, _hs = meta[k]
+                        world = pos_m[s0:s1] @ m[:3, :3].T + m[:3, 3]
+                        if on_face(world):
+                            return True
+        children, los, his = _placed_boxes(defn, by_id, cache)
+        if not children:
+            return False
+        near = range(len(children))
+        try:
             inv = np.linalg.inv(m)
+            # A face that holds the centre is within _GLUE_TOL of it in the
+            # world; the smallest stretch of ``m`` says how far that is here.
+            # Doubled, with a float's worth of slack for far-off coordinates.
+            tol = 2 * _GLUE_TOL / np.linalg.svd(
+                m[:3, :3], compute_uv=False).min()
+        except (np.linalg.LinAlgError, ZeroDivisionError):
+            pass
+        else:
             c = inv[:3, :3] @ centre + inv[:3, 3]
-            # The tolerance in this frame: a scaled-down copy needs more.
-            s = min(np.linalg.norm(m[:3, :3], axis=0).min(), 1.0) or 1.0
-            tol = _GLUE_TOL / s
-            hit = np.nonzero(np.all((lo - tol <= c) & (c <= hi + tol),
-                                    axis=1))[0]
-            if len(hit):
-                pos_m, _raw, meta = _defn_geom(defn)
-                for k in hit:
-                    _f, s0, s1, _hs = meta[k]
-                    world = pos_m[s0:s1] @ m[:3, :3].T + m[:3, 3]
-                    if on_face(world):
-                        return True
-        for ins in getattr(defn, "instances", []):
-            child = by_id.get(getattr(ins, "ref_idx", None))
-            if child is None or getattr(child, "is_image", False) or \
-                    getattr(child, "always_faces_camera", False):
-                continue
-            cm = np.array(_matrix(ins.matrix).data(),
-                          dtype=np.float64).reshape(4, 4, order="F")
+            tol += 1e-5 * np.abs(c).max()
+            if np.isfinite(c).all() and np.isfinite(tol):
+                near = np.nonzero(np.all(
+                    (los - tol <= c) & (c <= his + tol), axis=1))[0]
+        for k in near:
+            child, cm = children[k]
             if walk(child, m @ cm, depth + 1, stack):
                 return True
         return False
 
     return any(walk(r, np.eye(4), 0, frozenset()) for r in roots)
 
+
+
+def _image_use_key(child, placed, inherited):
+    import struct
+    return id(child), struct.pack("=16f", *placed.data()), inherited
+
+
+def _image_billboard_flags(roots, by_id, attr_map, proto_ids):
+    """Finish image attachment tests before an owned model loses geometry.
+
+    Called only after FlatGeometry proves the reachable graph is acyclic and
+    within the census depth limit. Follow the same world matrix/material chain
+    as _collect and, through a prototype, as _expand_images: the keys are the
+    exact matrices the image step composes, once per placement. Face-camera
+    subtrees flatten their own images and never run these attachment tests.
+    Only the booleans survive, not the source model or derived face geometry.
+    """
+    flags = {}
+    boxes: dict = {}
+    has_image: dict = {}
+
+    def holds_image(definition):
+        """Whether anything below ``definition`` is tested: most prototypes
+        hold no image, and their placements need no walking."""
+        oid = id(definition)
+        if oid not in has_image:
+            has_image[oid] = False
+            has_image[oid] = any(
+                getattr(child, "is_image", False)
+                or (not getattr(child, "always_faces_camera", False)
+                    and holds_image(child))
+                for ins in getattr(definition, "instances", ())
+                if (child := by_id.get(getattr(ins, "ref_idx", None))) is not None)
+        return has_image[oid]
+
+    def walk(definition, xform, inherited, world=None, top=False):
+        for ins in getattr(definition, "instances", ()):
+            child = by_id.get(getattr(ins, "ref_idx", None))
+            if child is None:
+                continue
+            matrix = _matrix(ins.matrix)
+            placed = matrix if top else xform * matrix
+            material = getattr(ins, "material_id", None)
+            inh = material if top else material or inherited
+            if getattr(child, "is_image", False):
+                seen = placed if world is None else world * placed
+                key = _image_use_key(child, seen, inh)
+                if key not in flags:
+                    faces = _image_quad_faces(child, seen, attr_map, inh)
+                    tex = next((a["texture"]["path"] for _o, _h, a in faces
+                                if a and "texture" in a), None)
+                    flags[key] = bool(tex and _image_has_cutout(tex)
+                                      and not _rests_on_a_face(
+                                          roots, by_id, faces[0][0], boxes))
+            elif getattr(child, "always_faces_camera", False) \
+                    or not holds_image(child):
+                continue
+            elif getattr(child, "id", None) in proto_ids:
+                walk(child, QMatrix4x4(), inh,
+                     placed if world is None else world * placed)
+            else:
+                walk(child, placed, inh, world)
+
+    for root in roots:
+        walk(root, QMatrix4x4(), None, top=True)
+    return flags
 
 def _soft_edge_segments(defn, xform, out) -> None:
     """Append the transformed endpoint pairs of ``defn``'s soft/smooth/
@@ -826,11 +1104,18 @@ def _soft_edge_segments(defn, xform, out) -> None:
             pairs.append((va.x, va.y, va.z))
             pairs.append((vb.x, vb.y, vb.z))
         arr = np.asarray(pairs, dtype=np.float64).reshape(-1, 3) * _INCH
-        try:
-            defn._soft_arr = arr
-        except AttributeError:      # __slots__ definition: just skip the cache
-            pass
+        _remember_geometry(defn, "_soft_arr", arr, arr.nbytes)
     if not len(arr):
+        return
+    if isinstance(out, SoftSegments):
+        # Same arithmetic and final quantization as _world_points, without
+        # expanding the endpoint array into millions of Python floats.
+        if xform.isIdentity():
+            world = arr
+        else:
+            m = np.array(xform.data(), dtype=np.float64).reshape(4, 4, order="F")
+            world = arr @ m[:3, :3].T + m[:3, 3]
+        out.add(world.astype(np.float32))
         return
     wl = _world_points(arr, xform)
     for i in range(0, len(wl), 2):
@@ -844,53 +1129,101 @@ def _soft_edge_segments(defn, xform, out) -> None:
 _hidden_tags: frozenset = frozenset()
 
 
+def _kept(ins, scene_hidden=frozenset()) -> bool:
+    """Whether a nested placement must stay an object of its own instead of
+    melting into what holds it: it has a tag, it is hidden itself
+    (the Hide stored on the placement), or a scene hides it. A tag and a hide only work on an
+    object, and once the geometry is flattened into the parent's mesh there
+    is none left to work on (#1329: every hidden group came in visible)."""
+    return bool(getattr(ins, "layer", "") or getattr(ins, "hidden", False)
+                or (scene_hidden and getattr(ins, "id", None) in scene_hidden))
+
+
+def _put_ident(entry, ids, hidden) -> None:
+    """Note :func:`_ident`'s ``(ids, hidden)`` on a payload group or child."""
+    if ids:
+        entry["skp_ids"] = list(ids)
+    if hidden:
+        entry["hidden"] = True
+
+
+def _ident(ins, chain=(), hidden_above=False):
+    """``(ids, hidden)`` for a placement that becomes an object.
+
+    ``ids`` is its own entity id first, then those of the flattened
+    placements around it (``chain``): when a scene hides one of those, it
+    hides this object with it, as the file means, although here the object
+    sits beside the mesh it came out of rather than inside it. ``hidden`` is
+    the placement's own Hide, or one above it (``hidden_above``)."""
+    own = getattr(ins, "id", None)
+    ids = ((own,) if own is not None else ()) + tuple(chain)
+    return ids, bool(hidden_above or getattr(ins, "hidden", False))
+
+
 def _loose_edge_segments(defn, xform, out) -> None:
-    """Append the transformed endpoint pairs of ``defn``'s LOOSE edges —
-    lines that bound no face — to ``out``. Only face rings were read, so a
-    group holding nothing but lines arrived empty and was dropped. Hidden
-    edges stay out (the file does not draw them), and so do the lines on a
-    tag the file hides (``_hidden_tags``, set by :func:`_adapt`): the
-    contour lines of a survey drawing kept on a hidden tag would otherwise
-    cover the plaza, and a line inside a group does not hide with its tag
-    here. Cached on the definition like the soft edges."""
+    """Append loose edges and explicitly tagged face-bound edges."""
     import numpy as np
+
     arr = getattr(defn, "_loose_arr", None)
-    if arr is None:
+    layers = getattr(defn, "_loose_layers", None)
+
+    if arr is None or layers is None:
         hidden_tags = _hidden_tags
         used = set()
         for face in getattr(defn, "faces", {}).values():
             for loop in getattr(face, "loops", None) or ():
                 used.update(eid for eid, _sense in loop)
+
         pairs = []
+        layers = []
+
         for eid, e in getattr(defn, "edges", {}).items():
-            if eid in used or getattr(e, "hidden", False):
+            if getattr(e, "hidden", False):
                 continue
-            if hidden_tags and getattr(e, "layer", None) in hidden_tags:
+
+            layer = getattr(e, "layer", None)
+
+            if eid in used and not layer:
                 continue
+
+            if hidden_tags and layer in hidden_tags:
+                continue
+
             va = defn.vertices.get(e.v1_id)
             vb = defn.vertices.get(e.v2_id)
             if va is None or vb is None:
                 continue
+
             pairs.append((va.x, va.y, va.z))
             pairs.append((vb.x, vb.y, vb.z))
+            layers.append(layer or None)
+
         arr = np.asarray(pairs, dtype=np.float64).reshape(-1, 3) * _INCH
-        try:
-            defn._loose_arr = arr
-        except AttributeError:      # __slots__ definition: just skip the cache
-            pass
+
+        _remember_geometry(defn, "_loose_arr", arr, arr.nbytes)
+        _remember_geometry(
+            defn, "_loose_layers", layers,
+            len(layers) * 8
+        )
+
     if not len(arr):
         return
+
     wl = _world_points(arr, xform)
     for i in range(0, len(wl), 2):
         a = wl[i]
         b = wl[i + 1]
-        out.append(((a[0], a[1], a[2]), (b[0], b[1], b[2])))
+        segment = ((a[0], a[1], a[2]), (b[0], b[1], b[2]))
+        layer = layers[i // 2] if i // 2 < len(layers) else None
+        out.append(segment + (layer,) if layer else segment)
 
 
 def _collect(defn, xform, by_id, attr_map, out, depth, stack,
              proto_ids=frozenset(), proto_uses=None, inherited=None,
              image_uses=None, edges_out=None, layer=None,
-             layer_uses=None, group_layer=None, loose_out=None) -> None:
+             layer_uses=None, group_layer=None, loose_out=None,
+             release=None, scene_hidden=frozenset(), chain=(),
+             hidden_above=False) -> None:
     """Append ``(outer, holes, attrs)`` faces for ``defn`` (transformed by
     ``xform``) and, recursively, for every definition its instances place.
 
@@ -913,7 +1246,13 @@ def _collect(defn, xform, by_id, attr_map, out, depth, stack,
     NOT flattened here — the composed placement matrix is recorded in
     ``proto_uses[(def_id, inherited)]`` instead, so the shared prototype is
     built once per inherited material and every copy becomes an O(1) instance
-    (``Group.xform``); the entry is ``(matrix, layer, instance name)``.
+    (``Group.xform``); the entry is ``(matrix, layer, instance name, ids,
+    hidden)``, the last two from :func:`_ident`.
+
+    A hidden placement, or one a scene hides (``scene_hidden``, entity ids),
+    is kept like a tagged one (:func:`_kept`), and a ``layer_uses`` entry is
+    ``(definition, matrix, inherited, layer, ids, hidden)``. ``chain`` and
+    ``hidden_above`` describe the flattened placements the faces belong to.
 
     ``loose_out`` collects the loose edges (lines on no face), like
     ``edges_out`` the soft ones."""
@@ -933,6 +1272,10 @@ def _collect(defn, xform, by_id, attr_map, out, depth, stack,
         _soft_edge_segments(defn, xform, edges_out)
     if loose_out is not None:
         _loose_edge_segments(defn, xform, loose_out)
+    if release is not None:
+        release(defn)
+        # No raw face/flattening locals need to survive child recursion.
+        del pos_m, raw_l, meta
     for ins in getattr(defn, "instances", []):
         rid = getattr(ins, "ref_idx", None)
         child = by_id.get(rid)
@@ -966,15 +1309,19 @@ def _collect(defn, xform, by_id, attr_map, out, depth, stack,
             continue
         if proto_uses is not None and cid in proto_ids:
             proto_uses.setdefault((cid, child_inherited), []).append(
-                (placed, out_layer, getattr(ins, "name", "") or None))
+                (placed, out_layer, getattr(ins, "name", "") or None,
+                 *_ident(ins, chain, hidden_above)))
             continue
-        if layer_uses is not None and getattr(ins, "layer", ""):
-            # Tagged nested instance → its own group carrying the layer.
-            layer_uses.append((child, placed, child_inherited, ins.layer))
+        if layer_uses is not None and _kept(ins, scene_hidden):
+            # Tagged or hidden nested instance → its own group, carrying
+            # its layer and its hide.
+            layer_uses.append((child, placed, child_inherited, out_layer,
+                               *_ident(ins, chain, hidden_above)))
             continue
         _collect(child, placed, by_id, attr_map, out, depth + 1, stack,
                  proto_ids, proto_uses, child_inherited, image_uses,
-                 edges_out, child_layer, layer_uses, group_layer, loose_out)
+                 edges_out, child_layer, layer_uses, group_layer, loose_out,
+                 release, scene_hidden, chain, hidden_above)
 
 
 def _subtree_polys(defn, by_id, memo, stack) -> int:
@@ -1112,7 +1459,8 @@ def _merge_equal_protos(protos):
             src, dst = protos[i], protos[keep]
             if not src["instances"]:
                 continue
-            for key in ("instance_layers", "instance_names"):
+            for key in ("instance_layers", "instance_names",
+                        "instance_skp_ids", "instance_hidden"):
                 if key in src or key in dst:
                     dst.setdefault(key, [None] * len(dst["instances"])).extend(
                         src.get(key) or [None] * len(src["instances"]))
@@ -1130,8 +1478,46 @@ def _merge_equal_protos(protos):
     return protos
 
 
+def _tag_opacities(path) -> dict:
+    """Tag name → opacity, read from the ``Layer_<tag>`` material XMLs of a
+    VFF file. openskp 1.6 (the installers' pin) keeps only a tag's RGB and
+    leaves those materials out of ``model.materials``, so an imported tag
+    lost its transparency (CI, 29-11). Same rule as the reader's own:
+    ``useTrans="1"`` → opacity ``1 - trans``, otherwise opaque."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+    out: dict = {}
+    if not path:
+        return out
+    try:
+        with zipfile.ZipFile(str(path)) as archive:
+            for entry in archive.namelist():
+                if not (entry.startswith("materials/")
+                        and entry.endswith("/material.xml")):
+                    continue
+                if archive.getinfo(entry).file_size > 1 << 20:
+                    continue
+                root = ET.fromstring(archive.read(entry))
+                for el in root.iter():
+                    name = el.get("name") or ""
+                    if not (el.tag.endswith("material")
+                            and name.startswith("Layer_")):
+                        continue
+                    if el.get("useTrans") == "1":
+                        try:
+                            trans = float(el.get("trans", 0.0))
+                        except ValueError:
+                            trans = 0.0
+                        out[name[6:]] = min(max(1.0 - trans, 0.0), 1.0)
+                    else:
+                        out[name[6:]] = 1.0
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError):
+        return {}
+    return out
+
+
 def file_layer_records(model):
-    """The file's layers (tags) as ``[{"name", "visible"}]`` — Scene-level,
+    """The file's tags with visibility and RGB/RGBA colour — Scene-level,
     so the importer can register them even when nothing sits on one yet.
     The model's default layer never travels (it IS IngeTrazo's default).
 
@@ -1144,6 +1530,17 @@ def file_layer_records(model):
     screenshots). ``visible`` is still honoured if a future library grows
     it, but ``hidden`` is what decides today.
     """
+    # VFF tag materials are kept in materials, not materials_by_id (the
+    # latter only joins paints used on geometry). Despite its name,
+    # OpenSKP's Material.transparency is already an opacity in 0..1.
+    tag_materials = {mat.name[6:]: mat
+                     for mat in getattr(model, "materials", []) or []
+                     if getattr(mat, "name", "").startswith("Layer_")}
+    opacities = {name: float(getattr(mat, "transparency", 1.0))
+                 for name, mat in tag_materials.items()}
+    if not opacities:
+        opacities = _tag_opacities(getattr(model, "_ingetrazo_source", None)
+                                   or getattr(model, "path", None))
     out = []
     for ly in getattr(model, "layers", []) or []:
         name = getattr(ly, "name", "")
@@ -1154,7 +1551,15 @@ def file_layer_records(model):
             visible = not bool(ly.hidden)
         else:
             visible = bool(getattr(ly, "visible", True))
-        out.append({"name": name, "visible": visible})
+        record = {"name": name, "visible": visible}
+        rgb = [getattr(ly, "color_" + c, None) for c in "rgb"]
+        if all(c is not None for c in rgb):
+            color = [c / 255.0 for c in rgb]
+            opacity = opacities.get(name, 1.0)
+            if opacity < 0.99995:
+                color.append(float(opacity))
+            record["color"] = color
+        out.append(record)
     return out
 
 
@@ -1197,7 +1602,28 @@ def _is_empty_model(model, skp_path, legacy_era: bool) -> bool:
     return bool((px == px[0]).all())
 
 
-def _adapt(model, name: str, skp_path=None):
+def _adapt(model, name: str, skp_path=None, *, consume=False):
+    """Adapt with a bounded temporary geometry cache, including on failure."""
+    import gc
+
+    enabled = gc.isenabled()
+    cache = _GeometryCache(_GEOMETRY_CACHE_BYTES)
+    token = _geometry_cache.set(cache)
+    gc.disable()
+    try:
+        if consume:
+            return _adapt_inner(model, name, skp_path, consume=True)
+        return _adapt_inner(model, name, skp_path)
+    finally:
+        try:
+            cache.clear()
+            _geometry_cache.reset(token)
+        finally:
+            if enabled:
+                gc.enable()
+
+
+def _adapt_inner(model, name: str, skp_path=None, *, consume=False):
     """An ``SkpModel`` → a payload ``{"backend", "groups", "protos"}`` or
     ``None`` when it yields no geometry (the seam reports it as unreadable).
 
@@ -1213,6 +1639,9 @@ def _adapt(model, name: str, skp_path=None):
     Definitions with faces that nothing instances are library entries not
     placed in the model — they are not part of the visible model, so we skip
     them.
+    ``consume=True`` transfers raw geometry ownership to this adaptation.
+    Geometry is discarded after its last prototype use; a failed consumed
+    adaptation must be reparsed. The default leaves caller models reusable.
     ``skp_path`` anchors where extracted texture images land; the material
     joins are guarded so PyPI 0.2.0 still imports (uncoloured)."""
     from formats.dae import _INST_MIN_POLYS, _INST_MIN_SAVED
@@ -1249,6 +1678,11 @@ def _adapt(model, name: str, skp_path=None):
         if root is None and getattr(d, "name", None) == "ROOT_MODEL":
             root = d
     roots = [root] if root is not None else list(defs.values())
+    # The entities the file's scenes hide (openskp ≥ Nov 2026): placements
+    # among them stay objects of their own, so a scene can hide them.
+    scene_hidden = frozenset(
+        eid for pg in (getattr(model, "pages", None) or [])
+        for eid in (getattr(pg, "hidden_entity_ids", None) or ()))
 
     # Shared-prototype census over the reachable tree.
     uses: dict = {}
@@ -1267,14 +1701,15 @@ def _adapt(model, name: str, skp_path=None):
                 return True
         return False
 
-    def _subtree_has_tagged(d, stack=frozenset()):
+    def _subtree_has_kept(d, stack=frozenset()):
+        # A tagged or hidden placement, or one a scene hides (``_kept``).
         if id(d) in stack:
             return False
         for ins in getattr(d, "instances", []):
-            if getattr(ins, "layer", ""):
+            if _kept(ins, scene_hidden):
                 return True
             c = by_id.get(getattr(ins, "ref_idx", None))
-            if c is not None and _subtree_has_tagged(c, stack | {id(d)}):
+            if c is not None and _subtree_has_kept(c, stack | {id(d)}):
                 return True
         return False
 
@@ -1284,8 +1719,8 @@ def _adapt(model, name: str, skp_path=None):
         # spot. Tagged-instance-carrying subtrees too: each copy's tagged
         # subtree must extract as its own layer group (the tagged child
         # itself usually re-shares one level down, with per-placement
-        # layers).
-        return not (_subtree_has_faceme(d) or _subtree_has_tagged(d))
+        # layers). Hidden placements count as tagged ones (``_kept``).
+        return not (_subtree_has_faceme(d) or _subtree_has_kept(d))
 
     proto_ids = set()
     for did, cnt in uses.items():
@@ -1312,8 +1747,8 @@ def _adapt(model, name: str, skp_path=None):
     # circle and a rectangle — arrives as nested groups instead of flattened
     # into the outermost one. A ``cnt == 1`` definition is placed exactly
     # once, so promoting it can only keep it inside its parent, never pull it
-    # out next to it. Shared definitions below the sharing thresholds still
-    # flatten into what holds them, as before.
+    # out next to it. Shared definitions below the sharing thresholds are
+    # kept further down, when every placement sits in a prototype (#1328).
     #
     # Tagged placements inside are no reason to flatten any more: a
     # prototype's children carry their own tag, so hiding it hides them
@@ -1321,7 +1756,8 @@ def _adapt(model, name: str, skp_path=None):
     # a tag survives as a per-face one the renderer does not filter — so a
     # tagged placement, and a shared definition with tagged placements
     # inside, becomes a prototype too. «01_EG» (walls, doors and furniture
-    # in subgroups on their own tags) arrived as one flat mesh.
+    # in subgroups on their own tags) arrived as one flat mesh. A hidden
+    # placement, or one a scene hides, likewise (#1329).
     def _promote_nested(d, stack=frozenset()):
         if id(d) in stack:
             return
@@ -1332,7 +1768,7 @@ def _adapt(model, name: str, skp_path=None):
                 continue
             if uses.get(getattr(c, "id", None)) == 1:
                 proto_ids.add(c.id)
-            elif ((getattr(ins, "layer", "") or _subtree_has_tagged(c))
+            elif ((_kept(ins, scene_hidden) or _subtree_has_kept(c))
                     and not _subtree_has_faceme(c)):
                 proto_ids.add(c.id)
             _promote_nested(c, stack | {id(d)})
@@ -1350,6 +1786,7 @@ def _adapt(model, name: str, skp_path=None):
     # Which definitions the file places as GROUPS, not components (see
     # openskp_compat): they import as groups.
     from formats import openskp_compat
+    openskp_compat.note_model_kinds(model)
     single_groups = {did for did in openskp_compat.group_definitions()
                      if uses.get(did) == 1}
     # A COMPONENT copied side by side at the top level is a component however
@@ -1380,6 +1817,76 @@ def _adapt(model, name: str, skp_path=None):
                 continue
             proto_ids.add(cid)
 
+    # A definition shared INSIDE a component keeps its place there too.
+    # ``_promote_nested`` above only goes down through definitions placed
+    # once, so a component holding two copies of a sub-assembly — each with
+    # its brackets, bolts and washers, none big enough for the sharing
+    # thresholds — arrived as ONE mesh named after the outermost component:
+    # the whole tree melted into it. Every definition whose placements ALL
+    # sit inside prototypes becomes a prototype too, outer levels first, so
+    # it stays a child of what holds it (never pulled out next to it). The
+    # budget keeps a tiny part repeated thousands of times flattened.
+    parents: dict = {}
+    for r in roots:
+        for ins in getattr(r, "instances", []):
+            c = by_id.get(getattr(ins, "ref_idx", None))
+            if c is not None:
+                parents.setdefault(getattr(c, "id", None), set()).add(None)
+    for did in uses:
+        d = by_id.get(did)
+        for ins in getattr(d, "instances", []) if d is not None else ():
+            c = by_id.get(getattr(ins, "ref_idx", None))
+            if c is not None:
+                parents.setdefault(getattr(c, "id", None), set()).add(did)
+    budget = _NESTED_KEEP_BUDGET
+    grew = True
+    while grew and budget > 0:
+        # Rounds until nothing more joins: a part placed in two prototypes
+        # qualifies only once both of them have.
+        grew = False
+        level = list(proto_ids)
+        seen = set(level)
+        while level and budget > 0:
+            nxt: list = []
+            for pid in level:
+                p = by_id.get(pid)
+                for ins in getattr(p, "instances", []) if p is not None \
+                        else ():
+                    c = by_id.get(getattr(ins, "ref_idx", None))
+                    cid = getattr(c, "id", None)
+                    if c is None or cid in seen:
+                        continue
+                    seen.add(cid)
+                    nxt.append(cid)
+                    if cid in proto_ids or getattr(c, "is_image", False) \
+                            or getattr(c, "always_faces_camera", False):
+                        continue
+                    if not parents.get(cid, {None}) <= proto_ids:
+                        continue        # placed somewhere that flattens
+                    n = uses.get(cid, 0)
+                    if n < 1 or n > budget:
+                        continue
+                    proto_ids.add(cid)
+                    budget -= n
+                    grew = True
+            level = nxt
+
+    # An owned model may drop raw geometry as it is copied, but images are
+    # placed last, after every prototype exists. So settle each image's
+    # attachment test first and keep what that last step still reads. A graph
+    # the census cannot prove safe keeps all of its geometry.
+    release_flat = None
+    image_flags = None
+    keep_images = frozenset()
+    if consume:
+        from formats.skp_consumption import FlatGeometry, image_stage_geometry
+        keep_images = image_stage_geometry(by_id)
+        flat = FlatGeometry(by_id, proto_ids, uses, roots, _MAX_DEPTH,
+                            keep_images)
+        if flat.proved:
+            image_flags = _image_billboard_flags(roots, by_id, attr_map, proto_ids)
+            release_flat = flat.release
+
     groups: list = []
     proto_uses: dict = {}
     image_uses: list = []
@@ -1398,7 +1905,7 @@ def _adapt(model, name: str, skp_path=None):
         lines: list = []
         _loose_edge_segments(r, ident, lines)
         if loose or lines:
-            loose_edges: list = []
+            loose_edges = SoftSegments()
             _soft_edge_segments(r, ident, loose_edges)
             groups.append({"name": name, "faces": loose,
                            "soft_edges": loose_edges, "loose_edges": lines})
@@ -1417,17 +1924,19 @@ def _adapt(model, name: str, skp_path=None):
                 image_uses.append((child, placed, inh, lay))
                 continue
             ins_name = getattr(ins, "name", "") or None
+            ids, hid = _ident(ins)
             if getattr(child, "id", None) in proto_ids:
                 proto_uses.setdefault((child.id, inh), []).append(
-                    (placed, lay, ins_name))
+                    (placed, lay, ins_name, ids, hid))
                 continue
             sub: list = []
-            sub_edges: list = []
+            sub_edges = SoftSegments()
             sub_lines: list = []
             _collect(child, placed, by_id, attr_map, sub, 0, set(),
                      proto_ids, proto_uses, inh, image_uses, sub_edges,
                      layer_uses=layer_uses, group_layer=lay,
-                     loose_out=sub_lines)
+                     loose_out=sub_lines, release=release_flat,
+                     scene_hidden=scene_hidden, chain=ids, hidden_above=hid)
             if sub or sub_lines:
                 # The name the user gave the group or copy, else its
                 # definition's («Group#3» is all a .skp names a group).
@@ -1439,26 +1948,31 @@ def _adapt(model, name: str, skp_path=None):
                       "axes": [float(x) for x in placed.data()]}
                 if lay:
                     gp["layer"] = lay
+                _put_ident(gp, ids, hid)
                 groups.append(gp)
 
-    # Tagged nested instances → their own groups carrying the layer, so a
-    # layer toggle hides them whole (faces AND edges) with no renderer work.
-    # The list grows while we walk it: a tagged instance inside a tagged
-    # instance extracts recursively.
+    # Tagged and hidden nested instances → their own groups carrying the
+    # layer and the hide, so a layer toggle or a scene hides them whole
+    # (faces AND edges) with no renderer work. The list grows while we walk
+    # it: a kept instance inside a kept instance extracts recursively.
     i = 0
     while i < len(layer_uses):
-        child, placed, inh, lay = layer_uses[i]
+        child, placed, inh, lay, ids, hid = layer_uses[i]
         i += 1
         sub = []
-        sub_edges = []
+        sub_edges = SoftSegments()
         _collect(child, placed, by_id, attr_map, sub, 0, set(),
                  proto_ids, proto_uses, inh, image_uses, sub_edges,
-                 layer_uses=layer_uses, group_layer=lay)
+                 layer_uses=layer_uses, group_layer=lay, release=release_flat,
+                 scene_hidden=scene_hidden, chain=ids, hidden_above=hid)
         if sub:
-            groups.append({"name": getattr(child, "name", None) or name,
-                           "faces": sub, "soft_edges": sub_edges,
-                           "layer": lay,
-                           "axes": [float(x) for x in placed.data()]})
+            gp = {"name": getattr(child, "name", None) or name,
+                  "faces": sub, "soft_edges": sub_edges,
+                  "axes": [float(x) for x in placed.data()]}
+            if lay:
+                gp["layer"] = lay
+            _put_ident(gp, ids, hid)
+            groups.append(gp)
 
     # Build each shared prototype ONCE, in local coordinates — per inherited
     # material, so a component painted red and green as a whole yields two
@@ -1470,6 +1984,13 @@ def _adapt(model, name: str, skp_path=None):
     # done inside a component: the hedge in piscina.igz is 4480 + 5120 faces
     # placed 48 times, and it arrived as 230400 real ones, twenty-four times
     # over, for the element that is 89% of that model.
+    # Count every inherited-material variant before releasing anything: a
+    # child may be flattened into several prototypes or shared by parents.
+    consumer = None
+    if image_flags is not None:
+        from formats.skp_consumption import PrototypeGeometry
+        consumer = PrototypeGeometry(by_id, proto_ids, proto_uses, roots,
+                                     _MAX_DEPTH, keep_images)
     protos: list = []
     index_of: dict = {}
 
@@ -1486,24 +2007,27 @@ def _adapt(model, name: str, skp_path=None):
         idx = index_of[key] = len(protos)
         protos.append(None)
         local: list = []
-        local_edges: list = []
+        local_edges = SoftSegments()
         local_lines: list = []
         local_images: list = []
         child_uses: dict = {}
         _collect(d, QMatrix4x4(), by_id, attr_map, local, 0, set(),
                  proto_ids, child_uses, inh, local_images,
                  edges_out=local_edges, loose_out=local_lines)
+        if consumer is not None:
+            consumer.release(key)
         children: list = []
         for (cid, cinh), places in child_uses.items():
             ci = _build_proto(cid, cinh)
             if ci is None:
                 continue
-            for xf, ly, nm in places:
+            for xf, ly, nm, ids, hid in places:
                 kid = {"proto": ci, "xform": xf}
                 if ly:
                     kid["layer"] = ly
                 if nm:
                     kid["name"] = nm
+                _put_ident(kid, ids, hid)
                 children.append(kid)
         protos[idx] = {"name": getattr(d, "name", None) or name,
                        "faces": local, "soft_edges": local_edges,
@@ -1525,14 +2049,20 @@ def _adapt(model, name: str, skp_path=None):
         idx = _build_proto(did, inh)
         if idx is None:
             continue
-        protos[idx]["instances"] = [xf for xf, _ly, _nm in uses]
-        if any(ly for _xf, ly, _nm in uses):
+        protos[idx]["instances"] = [u[0] for u in uses]
+        if any(u[1] for u in uses):
             # Layer (tag) per PLACEMENT — copies of one component can sit on
             # different layers.
-            protos[idx]["instance_layers"] = [ly for _xf, ly, _nm in uses]
-        if any(nm for _xf, _ly, nm in uses):
+            protos[idx]["instance_layers"] = [u[1] for u in uses]
+        if any(u[2] for u in uses):
             # Name per PLACEMENT too: each copy can carry its own.
-            protos[idx]["instance_names"] = [nm for _xf, _ly, nm in uses]
+            protos[idx]["instance_names"] = [u[2] for u in uses]
+        if any(u[3] for u in uses):
+            # Entity ids per placement, for the scenes that hide it.
+            protos[idx]["instance_skp_ids"] = [list(u[3]) for u in uses]
+        if any(u[4] for u in uses):
+            # And whether each copy is hidden: one can be, the next not.
+            protos[idx]["instance_hidden"] = [u[4] for u in uses]
 
     # The face-me pieces a prototype holds turn toward the camera from
     # their own WORLD spot, so they leave it like the ones outside any
@@ -1560,6 +2090,7 @@ def _adapt(model, name: str, skp_path=None):
     # always shows the WHOLE picture once (see _image_quad_faces). An
     # "always faces camera" component (Susan) flattens its whole subtree
     # into one billboard group — the flag decides, no heuristic needed.
+    image_boxes: dict = {}
     for child, placed, inh, lay in image_uses:
         if getattr(child, "is_image", False):
             faces = _image_quad_faces(child, placed, attr_map, inh)
@@ -1567,10 +2098,13 @@ def _adapt(model, name: str, skp_path=None):
                         if a and "texture" in a), None)
             # A cut-out turns to face the camera — unless it is stuck on a
             # face, like a logo on a device (#429): the file has no face-me
-            # flag for images, SketchUp never turns one.
-            billboard = bool(tex and _image_has_cutout(tex)
-                             and not _rests_on_a_face(roots, by_id,
-                                                      faces[0][0]))
+            # flag for images, and they are never turned.
+            if image_flags is not None:
+                billboard = image_flags[_image_use_key(child, placed, inh)]
+            else:
+                billboard = bool(tex and _image_has_cutout(tex)
+                                 and not _rests_on_a_face(
+                                     roots, by_id, faces[0][0], image_boxes))
         else:
             faces = []
             _collect(child, placed, by_id, attr_map, faces, 0, set(),
@@ -1589,6 +2123,10 @@ def _adapt(model, name: str, skp_path=None):
     # holds nothing but one placement — and a wholly empty entry simply
     # places nothing.
     protos = _merge_equal_protos(protos)
+    # Recursive helpers keep their closure cells alive until cyclic GC.
+    # Drop this private index now: applying the payload disables GC while
+    # constructing the scene, and must not retain the raw model alongside it.
+    by_id.clear()
 
     payload = {"backend": "openskp", "groups": groups, "protos": protos}
     if not groups and not any(e["faces"] or e["children"]
@@ -1605,8 +2143,17 @@ def _adapt(model, name: str, skp_path=None):
         payload["materials"] = materials
     file_layers = file_layer_records(model)
     if file_layers:
+        placements = {ly.name: getattr(ly, "folder", None)
+                      for ly in getattr(model, "layers", []) or []}
+        for raw in file_layers:
+            folder = placements.get(raw["name"])
+            if isinstance(folder, str) and folder:
+                raw["folder"] = folder
         payload["layers"] = file_layers
-    # The file's saved scenes (camera + hidden layers), inches → metres.
+    if getattr(model, "layer_folders", None):
+        payload["layer_folders"] = [dict(f) for f in model.layer_folders]
+    # The file's saved scenes (camera + hidden layers + the entities they
+    # hide), inches → metres.
     scenes = []
     for pg in getattr(model, "pages", []) or []:
         if getattr(pg, "eye", None) is None or \
@@ -1621,6 +2168,14 @@ def _adapt(model, name: str, skp_path=None):
             "parallel": getattr(pg, "parallel", False),
             "ortho_height": getattr(pg, "ortho_height", 0.0) * _INCH,
             "hidden_layers": list(getattr(pg, "hidden_layers", []) or []),
+            # Entity ids (placements, and edges and faces for hidden
+            # geometry): apply_payload turns the placements into groups.
+            "hidden_entities": list(
+                getattr(pg, "hidden_entity_ids", None) or []),
+            # Whether the scene saves its hidden objects at all ("Hidden
+            # Objects" ticked): True, False, or None when the file or an
+            # older OpenSKP does not say (openskp#660).
+            "saves_hidden_objects": getattr(pg, "use_hidden_objects", None),
         })
     if scenes:
         payload["scenes"] = scenes
@@ -1700,9 +2255,39 @@ def parse(path, progress=None):
     openskp_compat.reset_group_definitions()
     if progress is not None:
         progress(0.1, "Parsing .skp (OpenSKP)…")
-    model = openskp.SkpFile.open(str(path)).parse()
-    openskp_compat.resolve_face_layers(model)   # tag ids → names (#700)
-    openskp_compat.resolve_vff_annotations(model)   # dims/texts (#1226)
+    model = _parse_raw(openskp, openskp_compat, path)
     if progress is not None:
         progress(0.6, "Building geometry…")
-    return _adapt(model, Path(path).stem, skp_path=path)
+    # This model is private to this parse. Direct _adapt callers keep the
+    # reusable-model default; only the owned parse hands its geometry over.
+    return _adapt(model, Path(path).stem, skp_path=path, consume=True)
+
+
+def _parse_raw(openskp, openskp_compat, path):
+    """Run OpenSKP's eager parse with the cyclic garbage collector paused.
+
+    The parse builds tens of millions of small objects (vertices, edges, loops,
+    faces) that are all kept alive by the model, so every automatic generation
+    scan walks a growing graph and frees nothing. Reference counting still
+    runs; only the automatic cyclic scans are deferred until the parse returns,
+    and the caller's collector state is restored on every exit. Peak memory is
+    unchanged because nothing built here is garbage before the model exists.
+    Space_AsBuilt_Track.skp (442 MB): raw parse 95.9 s -> 61.8 s on the same
+    interpreter, max RSS 8.24 -> 8.51 GB.
+    """
+    import gc
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        model = openskp.SkpFile.open(str(path)).parse()
+        try:
+            model._ingetrazo_source = str(path)   # for _tag_opacities
+        except (AttributeError, TypeError):
+            pass
+        openskp_compat.resolve_face_layers(model)   # tag ids → names (#700)
+        openskp_compat.resolve_layer_folders(model)   # VFF tag hierarchy
+        openskp_compat.resolve_vff_annotations(model)   # dims/texts (#1226)
+    finally:
+        if enabled:
+            gc.enable()
+    return model

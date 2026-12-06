@@ -10,7 +10,7 @@ quantity takeoff — and later the IFC export to IngePresupuestos. Untagged
 geometry stays plain drawing.
 
 Storage:
-- loose faces: ``face.attrs["ifc"] = {"id": n, "class": ..., "name": ...}``
+- loose faces: ``face.attrs["ifc"] = {"id": n, "uid": ..., "class": ..., "name": ...}``
   — the ``attrs`` dict already survives the engine's face churn (push/pull,
   rebuilds, heals) and serialises with the document, so tags are durable.
 - groups: ``group.ifc = {"class": ..., "name": ...}`` (the group IS the
@@ -31,6 +31,8 @@ from __future__ import annotations
 import math
 
 from PySide6.QtGui import QVector3D
+
+from core.ifc_identity import new_identity
 
 #: Curated civil/architecture classes (IFC4 names).
 IFC_CLASSES = [
@@ -92,7 +94,7 @@ def next_object_id(scene) -> int:
     for mesh in (scene.loose_mesh, *_group_meshes(scene)):
         for attrs in face_attrs(mesh):
             tag = attrs.get("ifc")
-            if tag and isinstance(tag.get("id"), int):
+            if isinstance(tag, dict) and isinstance(tag.get("id"), int):
                 top = max(top, tag["id"])
     return top + 1
 
@@ -100,8 +102,20 @@ def next_object_id(scene) -> int:
 def tag_faces(faces, ifc_class: str, name: str, obj_id: int) -> None:
     global _TAG_EPOCH
     _TAG_EPOCH += 1
+    faces = list(faces)
+    # Updating an existing local object preserves its token. Applying a new
+    # local id creates a new object (including a deleted id reused later).
+    previous = next((f.attrs["ifc"] for f in faces
+                     if f.attrs.get("ifc", {}).get("id") == obj_id), None)
+    # A legacy tag keeps the deterministic integer-id fallback until it is
+    # removed; adding a UUID during a rename would change its GlobalId.
+    token = previous.get("uid") if previous is not None else new_identity()
     for f in faces:
-        f.attrs["ifc"] = {"id": obj_id, "class": ifc_class, "name": name}
+        import copy
+        extra = {"delivery": copy.deepcopy(previous["delivery"])} if (
+            previous and "delivery" in previous) else {}
+        f.attrs["ifc"] = {"id": obj_id, "class": ifc_class, "name": name,
+                          **({"uid": token} if token else {}), **extra}
 
 
 def untag_faces(faces) -> None:
@@ -112,11 +126,44 @@ def untag_faces(faces) -> None:
 
 
 def tag_group(group, ifc_class: str, name: str) -> None:
-    group.ifc = {"class": ifc_class, "name": name}
+    import copy
+    previous = group.ifc or {}
+    extra = {"delivery": copy.deepcopy(previous["delivery"])} if "delivery" in previous else {}
+    group.ifc = {"class": ifc_class, "name": name, **extra}
 
 
 def untag_group(group) -> None:
     group.ifc = None
+
+
+def _dict_tag(tag, owner=None) -> dict | None:
+    """``tag`` as a dict: scripts assign ``ifc`` freely, and a bare class
+    name must not stop the panel, the takeoff or the export (#1527)."""
+    if isinstance(tag, dict):
+        return tag
+    from formats.igz import _ifc_json
+    return _ifc_json(tag, owner)
+
+
+def _tagged(faces) -> dict:
+    """``{id: (tag, faces)}`` of the tagged ``faces``; a tag that is not a
+    dict is made one."""
+    by_id: dict = {}
+    for f in faces:
+        tag = f.attrs.get("ifc")
+        if tag and not isinstance(tag, dict):
+            tag = f.attrs["ifc"] = _dict_tag(tag)
+        if tag:
+            by_id.setdefault(tag.get("id"), (tag, []))[1].append(f)
+    return by_id
+
+
+def _by_tag_id(item) -> tuple:
+    """Sort key of :func:`_tagged`'s items: ids are numbers, but for those a
+    script wrote."""
+    k = item[0]
+    return (0, k, "") if isinstance(k, (int, float)) else (
+        (0, 0, "") if not k else (1, 0, str(k)))
 
 
 def face_set_area(faces) -> float:
@@ -261,20 +308,26 @@ def _face_tags_in(mesh, memo, seen) -> dict:
         seen.add(key)
         if key in memo:
             return {}
-    by_id: dict = {}
-    if _holds_face_tags(mesh):
-        for f in mesh.faces:
-            tag = f.attrs.get("ifc")
-            if tag:
-                by_id.setdefault(tag.get("id"), (tag, []))[1].append(f)
+    by_id = _tagged(mesh.faces) if _holds_face_tags(mesh) else {}
     if key is not None and not by_id:
         memo[key] = True
     return by_id
 
 
+def object_faces(obj: dict) -> list:
+    """The world-space faces a :func:`collect_objects` entry is measured
+    and exported from: the tagged loose faces, or the tagged group's mesh
+    with its placement and nested placements applied (PR #984, BastelBaus:
+    a moved group or component instance exported at its definition's
+    origin)."""
+    faces = obj.get("faces")
+    return faces if faces is not None else obj["world_faces"]
+
+
 def collect_objects(scene, memo: dict | None = None) -> list[dict]:
     """Every tagged BIM object in the document, with live quantities:
-    ``{"key", "class", "name", "area", "volume" (or None), "faces" | "group"}``.
+    ``{"key", "class", "name", "area", "volume" (or None), "faces"}``.
+    ``faces`` are in world space; whole-group objects also carry ``group``.
     Loose-face objects group by tag id; each tagged group is one object, at
     any depth of the tree. Tagged faces inside a group's mesh are one
     object per group and tag id: ``"faces"`` (world space) plus ``"owner"``
@@ -286,13 +339,8 @@ def collect_objects(scene, memo: dict | None = None) -> list[dict]:
     edit re-measures only what it touched (#857: 238 rebar bars took 25 s
     each time); entries no longer in the model are dropped from it."""
     out: list[dict] = []
-    by_id: dict = {}
-    for f in scene.loose_mesh.faces:
-        tag = f.attrs.get("ifc")
-        if tag:
-            by_id.setdefault(tag.get("id"), (tag, []))[1].append(f)
-    for obj_id, (tag, faces) in sorted(by_id.items(),
-                                       key=lambda kv: kv[0] or 0):
+    for obj_id, (tag, faces) in sorted(
+            _tagged(scene.loose_mesh.faces).items(), key=_by_tag_id):
         out.append({
             "key": ("faces", obj_id),
             "class": tag.get("class", ""),
@@ -304,13 +352,15 @@ def collect_objects(scene, memo: dict | None = None) -> list[dict]:
     seen = set()
     for g, base in _placed_groups(scene.groups):
         tag = getattr(g, "ifc", None)
+        if tag and not isinstance(tag, dict):
+            tag = g.ifc = _dict_tag(tag, g.name)
         if not tag:
             found = _face_tags_in(g.mesh, memo, seen)
             if not found:
                 continue            # most groups: no matrix to compose
             m = _compose(base, getattr(g, "xform", None))
-            for obj_id, (ftag, faces) in sorted(
-                    found.items(), key=lambda kv: kv[0] or 0):
+            for obj_id, (ftag, faces) in sorted(found.items(),
+                                                key=_by_tag_id):
                 if m is not None:
                     faces = _moved_faces(faces, m)
                 out.append({
@@ -341,7 +391,11 @@ def collect_objects(scene, memo: dict | None = None) -> list[dict]:
             "name": tag.get("name", ""),
             "area": face_set_area(faces),
             "volume": face_set_volume(faces),
+            # Consumers must use the same placed geometry as the quantities;
+            # g.mesh alone loses instance transforms and nested placements.
+            "faces": faces,
             "group": g,
+            "world_faces": faces,
         }
         if memo is not None:
             memo[sig] = obj
@@ -436,7 +490,12 @@ def class_quantities(ifc_class: str, faces):
     ``(kind, name, value)`` with kind in {"area", "volume", "length",
     "weight"} and
     ``metrado`` is ``(value, unit)`` in the class's budget unit (value may
-    be ``None`` when not computable, e.g. volume of an open set)."""
+    be ``None`` when not computable, e.g. volume of an open set).
+
+    A wall or a slab whose side, or a linear piece whose length, its shape
+    does not say (:mod:`core.bim_shape`) has neither that quantity nor a
+    metrado: none is better than a wrong one."""
+    from core.bim_shape import axis_length, slab_side, wall_side
     faces = list(faces)
     unit = METRADO_UNIT.get(ifc_class, "m2")
     if not faces:
@@ -454,25 +513,23 @@ def class_quantities(ifc_class: str, faces):
 
     metrado = None
     if ifc_class == "IfcWall":
-        side_gross = big.area()
-        side_net = face_net_area(big)
+        # One side of the wall, whatever lines divide it and however it
+        # turns; ``None`` for a shape that has no side to speak of.
+        side_gross, side_net = wall_side(faces, volume) or (None, None)
         add("length", "Height", dz)
-        if dz > 1e-9:
+        if dz > 1e-9 and side_gross:
             add("length", "Length", side_gross / dz)
-        if side_net > 1e-9 and closed:
+        if side_net and side_net > 1e-9 and closed:
             add("length", "Width", volume / side_net)
         add("area", "GrossSideArea", side_gross)
         add("area", "NetSideArea", side_net)
         add("volume", "GrossVolume", volume)
         metrado = side_net
     elif ifc_class == "IfcSlab":
-        gross = big.area()
-        net = face_net_area(big)
-        perim = sum((big.loop[i].position
-                     - big.loop[(i + 1) % len(big.loop)].position).length()
-                    for i in range(len(big.loop)))
+        # One face of the slab, whole, whatever lines divide it.
+        gross, net, perim = slab_side(faces, volume) or (None, None, None)
         add("length", "Perimeter", perim)
-        if net > 1e-9 and closed:
+        if net and net > 1e-9 and closed:
             add("length", "Width", volume / net)
         add("area", "GrossArea", gross)
         add("area", "NetArea", net)
@@ -491,9 +548,9 @@ def class_quantities(ifc_class: str, faces):
         add("volume", "GrossVolume", volume)
         metrado = volume
     elif ifc_class == "IfcBeam":
-        length = max(dx, dy, dz)
+        length = axis_length(faces)
         add("length", "Length", length)
-        if length > 1e-9 and closed:
+        if length and length > 1e-9 and closed:
             add("area", "CrossSectionArea", volume / length)
         add("volume", "GrossVolume", volume)
         metrado = volume
@@ -503,23 +560,26 @@ def class_quantities(ifc_class: str, faces):
         add("volume", "GrossVolume", volume)
         metrado = volume
     elif ifc_class == "IfcPile":
-        add("length", "Length", dz)
+        length = axis_length(faces, "upright")
+        add("length", "Length", length)
         add("volume", "GrossVolume", volume)
-        metrado = dz
+        metrado = length
     elif ifc_class in ("IfcMember", "IfcRailing"):
-        length = max(dx, dy) if ifc_class == "IfcRailing" else max(dx, dy, dz)
+        length = axis_length(
+            faces, "level" if ifc_class == "IfcRailing" else "any")
         add("length", "Length", length)
         add("volume", "GrossVolume", volume)
         metrado = length
     elif ifc_class == "IfcReinforcingBar":
-        # A straight bar (#495): its length is the longest extent, its
+        # A straight bar (#495): its length is its axis', its
         # diameter the round section that holds its volume, its weight the
         # steel in it -- reinforcement is billed by the kilo.
-        length = max(dx, dy, dz)
+        length = axis_length(faces)
         add("length", "Length", length)
-        if closed and length > 1e-9:
+        if closed and length and length > 1e-9:
             add("length", "NominalDiameter",
                 2.0 * (volume / (math.pi * length)) ** 0.5)
+        if closed:
             add("weight", "Weight", volume * STEEL_DENSITY)
             metrado = volume * STEEL_DENSITY
     elif ifc_class == "IfcCovering":
@@ -549,17 +609,44 @@ def class_quantities(ifc_class: str, faces):
     return QSET_NAMES.get(ifc_class, "BaseQuantities"), entries, (metrado, unit)
 
 
-def quantities_csv(scene) -> str:
+def object_matches(obj: dict, query: str = "",
+                   classes: set | None = None) -> bool:
+    """Whether a takeoff object passes the BIM panel's filters: its class
+    among ``classes`` (``None``: every class) and ``query`` (already
+    casefolded) in its name, its class or its ``outline`` (the groups it
+    sits in, «Group 1/Group 2») — with ``*`` and ``?`` as wildcards, as in
+    the Browser."""
+    from core.outliner import text_matches
+    cls = obj.get("class", "")
+    if classes is not None and cls not in classes:
+        return False
+    if not query:
+        return True
+    return any(text_matches(t, query) for t in (
+        obj.get("name") or "", cls, cls.removeprefix("Ifc"),
+        obj.get("outline") or ""))
+
+
+def object_metrado(obj: dict) -> tuple:
+    """``(metrado, unit)`` of a takeoff object — the class's budget
+    measure — kept on the object, so a memoised one reuses it."""
+    if "metrado" not in obj:
+        # object_faces: world space, as PR #984 measures a placed group.
+        obj["metrado"] = class_quantities(obj["class"],
+                                          object_faces(obj))[2]
+    return obj["metrado"]
+
+
+def quantities_csv(scene, objects: list | None = None) -> str:
     """The takeoff table (metrado) as CSV — the pre-IFC bridge to
     IngePresupuestos: model → budget quantities in one export. ``metrado``
     is the per-class budget measure (wall face m², column m³, pile m,
-    door und); area/volume stay as the raw shell numbers."""
+    door und); area/volume stay as the raw shell numbers. ``objects``
+    (from :func:`collect_objects`) exports those alone — the rows the BIM
+    panel shows; ``None``: every object of the model."""
     lines = ["class,name,metrado,unit,area_m2,volume_m3"]
-    for obj in collect_objects(scene):
-        faces = obj.get("faces")
-        if faces is None:
-            faces = list(obj["group"].mesh.faces)
-        _, _, (metrado, unit) = class_quantities(obj["class"], faces)
+    for obj in collect_objects(scene) if objects is None else objects:
+        metrado, unit = object_metrado(obj)
         met = "" if metrado is None else f"{metrado:.4f}"
         vol = "" if obj["volume"] is None else f"{obj['volume']:.4f}"
         name = (obj["name"] or "").replace('"', "'")

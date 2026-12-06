@@ -51,23 +51,29 @@ def busy_plane(scene, new_points):
     return None
 from core.i18n import tr
 from core.axes import plane_axes  # drawing axes (#44)
-from tools.base import AxisMagnet, PlaneLock, Tool, ToolContext
+from tools.base import (AxisMagnet, PlaneLock, Tool, ToolContext,
+                        retype_open)
 
 
 class _RadialTool(AxisMagnet, PlaneLock, Tool):
     """Shared centre+radius regular-polygon tool. Subclasses set ``sides``."""
 
     sides: int = 24
+    #: The Polygon tool sets it: its edges are a polygon, not a circle.
+    _polygon = False
     vcb_label = "Radius"
     #: Whether Ctrl toggles the guide-circle mode (only the Circle tool).
     _guide_capable = False
 
     def vcb_caption(self) -> str:
-        """'Sides' before the centre, 'Radius' after.
+        """'Sides' before the centre, 'Radius' after — and right after
+        a shape is drawn, while a typed number still resizes it (#414).
 
         Returns the English source label; the status bar translates it.
         """
-        return "Radius" if self.start_point is not None else "Sides"
+        if self.start_point is not None or self._radius_retype_open():
+            return "Radius"
+        return "Sides"
 
     def __init__(self) -> None:
         self.start_point: QVector3D | None = None   # centre (also drives work plane)
@@ -92,6 +98,7 @@ class _RadialTool(AxisMagnet, PlaneLock, Tool):
     def on_click(self, ctx: ToolContext) -> None:
         self.note_plane(ctx.viewport)
         if self.start_point is None:
+            self._last = None        # a new centre ends the retype window
             self.start_point = ctx.world
             if self.work_plane is None:
                 self.work_plane = self.locked_work_plane(ctx.world)
@@ -131,28 +138,55 @@ class _RadialTool(AxisMagnet, PlaneLock, Tool):
         stack = getattr(getattr(viewport, "history", None), "undo_stack", None)
         if (self.start_point is None and last is not None and stack
                 and stack[-1] is last[0]):
-            _cmd, center, rim, u, v = last
-            viewport.history.undo()
-            d = rim - center
-            r = math.hypot(QVector3D.dotProduct(d, u), QVector3D.dotProduct(d, v))
-            a0 = math.atan2(QVector3D.dotProduct(d, v), QVector3D.dotProduct(d, u))
-            pts = [center + (u * math.cos(a0 + 2.0 * math.pi * k / n)
-                             + v * math.sin(a0 + 2.0 * math.pi * k / n)) * r
-                   for k in range(n)]
-            self._commit(viewport, pts, axes=(u, v), center=center)
+            self._redraw_last(viewport, n, None)
         viewport.update()
         return True
 
+    def _radius_retype_open(self) -> bool:
+        """Whether a plain number typed now is the NEW RADIUS of the shape
+        just drawn (#414): idle, and that shape still the last thing done.
+        Outside that window an idle number is the side count, as before."""
+        last = self._last
+        return (self.start_point is None and last is not None
+                and retype_open(self._viewport, last[0]))
+
+    def _redraw_last(self, viewport, n: int, radius: float | None) -> None:
+        """Undo the shape just drawn and draw it again in place — same
+        centre, plane and vertex direction — with ``n`` sides and, if
+        given, the new ``radius``. One undo step however many times."""
+        _cmd, center, rim, u, v = self._last
+        d = rim - center
+        r = math.hypot(QVector3D.dotProduct(d, u), QVector3D.dotProduct(d, v))
+        if radius is not None:
+            r = radius
+        a0 = math.atan2(QVector3D.dotProduct(d, v), QVector3D.dotProduct(d, u))
+        pts = [center + (u * math.cos(a0 + 2.0 * math.pi * k / n)
+                         + v * math.sin(a0 + 2.0 * math.pi * k / n)) * r
+               for k in range(n)]
+        viewport.history.undo()
+        self._commit(viewport, pts, axes=(u, v), center=center)
+
     def value_is_unitless(self) -> bool:
         """Before the centre the typed number is a side COUNT (#176);
-        after it, the radius, a length in the document's unit."""
-        return self.start_point is None
+        after it, the radius, a length in the document's unit. Right after
+        a shape is drawn it is that shape's new radius (#414), a length
+        too; «24s» still sets the sides."""
+        return self.start_point is None and not self._radius_retype_open()
 
     def on_value(self, viewport, value) -> bool:
         """Before the centre is placed, a typed number sets the **side count**
-        (type sides + Enter); after it, the number is the **radius**."""
+        (type sides + Enter); after it, the number is the **radius**.
+
+        Right after a shape is drawn, the number is its new radius instead:
+        the shape is redrawn in place (the hot retype of #414)."""
         if isinstance(value, tuple):
             return False
+        if self._radius_retype_open():
+            if value <= 0.0:
+                return False
+            self._redraw_last(viewport, self.sides, value)
+            viewport.update()
+            return True
         if self.start_point is None:
             n = int(round(value))
             if n >= 3:
@@ -177,6 +211,7 @@ class _RadialTool(AxisMagnet, PlaneLock, Tool):
 
     def on_cancel(self, viewport) -> None:
         self._reset()
+        self._last = None            # Esc closes the retype window
         viewport.update()
 
     # ---- Preview ------------------------------------------------------------
@@ -273,31 +308,46 @@ class _RadialTool(AxisMagnet, PlaneLock, Tool):
         segments = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
         # The outline is drawn (a 24-segment circle reads round). What hides is
         # only a *swept* curve's vertical facets — done by Push/Pull, not here.
-        if flat_drawing(viewport.scene, pts):
-            # Flat drawing: rebuild the plane's faces from the edge graph — the
-            # deterministic planar arrangement. A circle crossing a square
-            # splits both and every region (the quarter inside, the rest of the
-            # disc) becomes its own face; an isolated circle still yields the
-            # disc. TagCurve first so the rebuild carries the curve id over.
-            extra = [TagCurveCommand(list(pts), closed=True),
-                     RebuildPlanarFacesCommand()]
-        elif (plane := busy_plane(viewport.scene, pts)) is not None:
-            # 3D scene, but the drawing plane already carries content: run the
-            # SCOPED arrangement on just that plane. The disc face goes in
-            # first so the new regions count as covered; the rebuild then
-            # splits every intersection (circle over circle next to a solid).
+        if (plane := busy_plane(viewport.scene, pts)) is not None:
+            # The drawing plane already carries content: run the SCOPED
+            # arrangement on just that plane. The disc face goes in first so
+            # the new regions count as covered; the rebuild then splits every
+            # intersection (a circle crossing a square: the quarter inside,
+            # the rest of the disc and of the square, each its own face) and
+            # leaves the regions nobody covered empty. A flat drawing used to
+            # take the full rebuild here, which filled every region — the
+            # holes the user had cut came back (#1702).
+            # The cycles the loop closes with what is there are found as a
+            # drawn Line's are, so a polygon from this tool and the same
+            # polygon drawn with Line give the same faces (#1702).
             from core.history import RebuildPlaneFacesCommand
-            extra = [AddFaceCommand(list(pts)),
-                     TagCurveCommand(list(pts), closed=True),
+            # Its own face only where it traces edges already there — a
+            # circle redrawn on a hole caps it on purpose, and no cycle is
+            # new for the planner to find. Elsewhere that face, laid over
+            # the crossings, left a stray vertex on a crossed facet.
+            mesh = viewport.scene.mesh
+            traced = all(
+                (va := mesh.vertex_at(a)) is not None
+                and (vb := mesh.vertex_at(b)) is not None
+                and mesh.find_edge(va, vb) is not None
+                for a, b in segments)
+            extra = ([AddFaceCommand(list(pts))] if traced else []) + [
+                     TagCurveCommand(list(pts), closed=True,
+                                    polygon=self._polygon),
                      RebuildPlaneFacesCommand(*plane)]
+            detect = True
         else:
             extra = [AddFaceCommand(list(pts)),
-                     TagCurveCommand(list(pts), closed=True)]
+                     TagCurveCommand(list(pts), closed=True,
+                                    polygon=self._polygon)]
+            detect = False
         cmd = build_add_edges(
-            viewport.scene, segments, detect_faces=False, extra=extra)
+            viewport.scene, segments, detect_faces=detect, extra=extra)
         viewport.history.execute(cmd)
-        # What «Ns» typed next needs to rebuild this shape in place.
+        # What «Ns» or a new radius typed next needs to rebuild this shape
+        # in place.
         self._last = (cmd, QVector3D(center), QVector3D(pts[0]), *axes)
+        self._viewport = viewport
         self._reset()
         viewport.update()
 
@@ -375,6 +425,9 @@ class CircleTool(_RadialTool):
 
 
 class PolygonTool(_RadialTool):
+    #: Its edges select whole like a circle's, but its prism keeps hard
+    #: sides (#1547).
+    _polygon = True
     name = "Polygon"
     shortcut = None  # Polygon has no default; G = Make Component
     description = (

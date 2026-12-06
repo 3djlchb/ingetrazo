@@ -34,8 +34,10 @@ import random
 from collections import defaultdict
 from typing import Optional
 
+import numpy as np
 from PySide6.QtGui import QVector3D
 
+from core import topo_native
 from core.arrangement import (
     _TOL,
     _area_floor,
@@ -47,7 +49,8 @@ from core.arrangement import (
 )
 from core.mesh import _key as _vkey
 from core.orient import (
-    _face_components,
+    _component_arrays,
+    _flood_components,
     _face_triangles,
     _pack_lists,
     ray_parity_outside,
@@ -74,8 +77,9 @@ class RebuildCache:
     entry."""
 
     __slots__ = ("tris", "norm", "cent", "token", "_packed", "_comp",
-                 "_comp_token", "seed_faces", "_scope", "_scope_token",
-                 "dropped")
+                 "_comp_arrays", "_comp_token", "seed_faces", "_scope",
+                 "_scope_token", "dropped", "_part", "_part_token",
+                 "_part_next", "_part_live")
 
     def __init__(self) -> None:
         #: Outlines (3D segment pairs) of the strips a rebuild found inside
@@ -91,7 +95,14 @@ class RebuildCache:
         self.token = 0
         self._packed: tuple = (None, None, None)
         self._comp: Optional[dict] = None
+        self._comp_arrays: Optional[tuple] = None
         self._comp_token = -1
+        #: Labels of SOME components (those of the faces asked about), for
+        #: the current ``token``: see :meth:`components_of`.
+        self._part: dict = {}
+        self._part_token = -1
+        self._part_next = 0
+        self._part_live: Optional[set] = None
         #: The operation's own faces. Their components are the only solids a
         #: rebuild may touch, so every whole-mesh scan narrows to them.
         self.seed_faces: set = set()
@@ -102,9 +113,34 @@ class RebuildCache:
         """Face → edge-connected component label, recomputed when the mesh
         changes."""
         if self._comp is None or self._comp_token != self.token:
-            self._comp = _face_components(mesh)
+            arrays = _component_arrays(mesh)
+            self._comp = dict(zip(arrays[0], arrays[3].tolist()))
+            self._comp_arrays = arrays
             self._comp_token = self.token
         return self._comp
+
+    def components_of(self, mesh, roots) -> dict:
+        """Face → component label for every face of the components of
+        ``roots`` (the ones in the mesh) — and of any asked before since the
+        mesh last changed. Labels are only names: they match each other,
+        not :meth:`components`'.
+
+        Found by flooding from the roots (:func:`_flood_components`) — the
+        union-find of
+        :meth:`components` walked every edge of the group, eleven times for
+        one push in a 9 674-face group of the Plaza whose pushed solid held
+        ~320 faces (night of 19-11)."""
+        if self._part_token != self.token:
+            self._part = {}
+            self._part_token = self.token
+            self._part_next = 0
+            self._part_live = None
+        live = self._part_live
+        if live is None:
+            live = self._part_live = set(mesh.faces)
+        self._part_next = _flood_components(roots, live, self._part,
+                                            self._part_next)
+        return self._part
 
     def scope(self, mesh):
         """``(faces, edges)`` of the solids the operation is working in, or
@@ -125,7 +161,7 @@ class RebuildCache:
             return None
         if self._scope is not None and self._scope_token == self.token:
             return self._scope
-        comp = self.components(mesh)
+        comp = self.components_of(mesh, self.seed_faces)
         live = {comp[f] for f in self.seed_faces if f in comp}
         if not live:
             self._scope, self._scope_token = None, self.token
@@ -134,8 +170,21 @@ class RebuildCache:
         fset = set(faces)
         # An edge belongs to the scope when a face of it does. A faceless edge
         # is plane debris a rebuild may still need to re-trace, so it stays.
-        edges = [e for e in mesh.edges
-                 if not e.faces or any(f in fset for f in e.faces)]
+        # The faces an edge lists in the mesh are all of one component, so
+        # its first one answers — unless that one is gone from the mesh.
+        live_faces = self._part_live
+        edges = []
+        add = edges.append
+        for e in mesh.edges:
+            fs = e.faces
+            if not fs:
+                add(e)
+                continue
+            f0 = fs[0]
+            if f0 in fset:
+                add(e)
+            elif f0 not in live_faces and any(f in fset for f in fs):
+                add(e)
         self._scope = (faces, edges)
         self._scope_token = self.token
         return self._scope
@@ -161,16 +210,19 @@ class RebuildCache:
             self.cent[f] = c
         return c
 
-    def packed(self, mesh, shadowed, want=None):
+    def packed(self, mesh, shadowed, want=None, comp=None):
         """The packed parity triangles of the counted faces (boundary, not
-        shadowed, and — when ``want`` is given — in one of those components),
-        memoised until the mesh changes."""
+        shadowed, and — when ``want`` is given — in one of those components
+        of ``comp``, the labelling they come from: :meth:`components` when
+        not said), memoised until the mesh changes."""
+        part = comp is not None and comp is self._part
         key = (frozenset(shadowed) if shadowed else None,
-               frozenset(want) if want is not None else None)
+               frozenset(want) if want is not None else None, part)
         tok, k, val = self._packed
         if tok == self.token and k == key and val is not None:
             return val
-        comp = self.components(mesh) if want is not None else None
+        if want is not None and comp is None:
+            comp = self.components(mesh)
         val = _pack_lists([
             self.triangles(f) for f in mesh.faces
             if not f.interior and f not in shadowed
@@ -192,7 +244,71 @@ def _on_plane(pos: QVector3D, origin: QVector3D, normal: QVector3D) -> bool:
 _SAMPLE_OFF = 1e-3
 
 
+def _flat_loops(groups):
+    """``(points, xy (N,2), sizes (L,), counts (G,))`` of ``groups`` — each
+    ``(outer, holes)`` — as the Rust kernels of the "outline" family read
+    them: every loop's points one after another, each loop's length, each
+    group's number of loops. ``points`` is the same run as a list, so a plan
+    can name a point by its row and get the caller's own tuple back.
+    ``None`` when the points are not all plain ``(x, y)`` numbers (or there
+    are none): the Python twin then does the job."""
+    pts: list = []
+    sizes: list = []
+    counts: list = []
+    for outer, holes in groups:
+        loops = (outer, *holes)
+        counts.append(len(loops))
+        for loop in loops:
+            sizes.append(len(loop))
+            pts.extend(loop)
+    if not pts:
+        return None
+    try:
+        xy = np.array(pts, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if xy.ndim != 2 or xy.shape[1] != 2:
+        return None
+    return (pts, xy, np.array(sizes, dtype=np.int64),
+            np.array(counts, dtype=np.int64))
+
+
+def _flat_segs(segs):
+    """2D segments ``((ax, ay), (bx, by))`` as a (K,4) array, or ``None``
+    when they are not plain numbers."""
+    if not segs:
+        return np.empty((0, 4), dtype=np.float64)
+    try:
+        arr = np.array(segs, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if arr.shape != (len(segs), 2, 2):
+        return None
+    return arr.reshape(-1, 4)
+
+
+def _region_test_points(regions_xy):
+    """:func:`_region_test_point` of every ``(outer, holes)`` of
+    ``regions_xy`` in one go, by the Rust kernel — or ``None`` when it is
+    off or abstains; the caller then asks :func:`_region_test_point` region
+    by region, as it always did."""
+    if not topo_native.enabled("outline"):
+        return None
+    flat = _flat_loops(regions_xy)
+    if flat is None:
+        return None
+    return topo_native.call("outline", "outline_region_points",
+                            flat[1], flat[2], flat[3])
+
+
 def _region_test_point(outer_xy, holes_xy):
+    """One region's test point. A lone call stays in Python (handing one
+    quad to the kernel costs more than computing it); the plane rebuild asks
+    for all its regions at once with :func:`_region_test_points`."""
+    return _region_test_point_py(outer_xy, holes_xy)
+
+
+def _region_test_point_py(outer_xy, holes_xy):
     """A point inside ``outer_xy`` but outside every hole — so the classifier
     samples the region's *material*, not a void. The plain centroid of an annular
     region (a cap with a skylight) falls in the hole, which would misread it as
@@ -238,7 +354,46 @@ def _on_seg2(p, a, b, tol: float = _TOL / 2) -> bool:
     return -tol <= dot <= abx * abx + aby * aby + tol
 
 
+def _pairs_on_segs(pairs, segs) -> list:
+    """For each ``(a, b)`` of ``pairs``, whether both points lie on one
+    segment of ``segs`` (:func:`_on_seg2`): the pair runs along it."""
+    if pairs and topo_native.enabled("outline"):
+        p4, s4 = _flat_segs(pairs), _flat_segs(segs)
+        if p4 is not None and s4 is not None:
+            plan = topo_native.call("outline", "outline_pairs_on_segs",
+                                    p4, s4)
+            if plan is not None:
+                return plan
+    return _pairs_on_segs_py(pairs, segs)
+
+
+def _pairs_on_segs_py(pairs, segs) -> list:
+    return [any(_on_seg2(pa, a, b) and _on_seg2(pb, a, b) for a, b in segs)
+            for pa, pb in pairs]
+
+
 def _union_outline(solid_regions_xy, keep_segs=None) -> list:
+    """:func:`_union_outline_py` by the Rust kernel (``outline_union``) when
+    it is on and does not abstain: the kernel reads the loops as flat arrays
+    and answers with the faces as rows of them, so the loops returned hold
+    the very point tuples that came in — as the twin's do."""
+    if not isinstance(solid_regions_xy, (list, tuple)):
+        solid_regions_xy = list(solid_regions_xy)
+    if topo_native.enabled("outline"):
+        flat = _flat_loops(solid_regions_xy)
+        keep = _flat_segs(keep_segs) if flat is not None else None
+        if keep is not None:
+            pts = flat[0]
+            plan = topo_native.call("outline", "outline_union",
+                                    flat[1], flat[2], keep)
+            if plan is not None:
+                return [([pts[i] for i in outer],
+                         [[pts[i] for i in h] for h in holes])
+                        for outer, holes in plan]
+    return _union_outline_py(solid_regions_xy, keep_segs)
+
+
+def _union_outline_py(solid_regions_xy, keep_segs=None) -> list:
     """Union a set of 2D regions (each ``(outer, [holes])`` wound as the
     arrangement winds them — outer CCW, holes CW) into ``[(outer, [holes])]``,
     dropping every edge interior to the union (it appears in two solid regions,
@@ -364,12 +519,20 @@ def _union_outline(solid_regions_xy, keep_segs=None) -> list:
     for h in holes:
         hp = _interior_point(h)
         hkeys = frozenset(_key2(p) for p in h)
+        h_area = -_signed_area(h)
         for outer, hl in result:
             if (len(outer) == len(h)
                     and frozenset(_key2(p) for p in outer) == hkeys):
                 # The hole is this outer's *own* outline — a region kept as
                 # its own face (a crease/user-edge split). The hole belongs to
                 # the enclosing face, not to the face it would annihilate.
+                continue
+            if _signed_area(outer) <= h_area + _area_floor(h):
+                # An outer no larger than the hole lies INSIDE it: the hole's
+                # sample point can land in a face kept within the hole (the
+                # inner panel of a framed window: a ring pushed in and back
+                # flush keeps its outline, #864, and the wall's hole went to
+                # the panel in the middle — the wall came out unholed).
                 continue
             if _point_in_polygon(hp, outer):
                 hl.append(h)
@@ -380,7 +543,8 @@ def _union_outline(solid_regions_xy, keep_segs=None) -> list:
 def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
                   fresh=(), keep_mode: bool = False,
                   removing: bool = True, op=None,
-                  cache: Optional[RebuildCache] = None) -> Optional[list]:
+                  cache: Optional[RebuildCache] = None,
+                  keep_edges=()) -> Optional[list]:
     """Recompute the solid *boundary* faces of ``mesh`` on the plane
     ``(origin, normal)``.
 
@@ -495,12 +659,15 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
         packed = _pack_lists([t for f, t in _face_triangles(mesh).items()
                               if not f.interior and f not in shadowed])
     else:
-        comp = cache.components(mesh)
+        # Narrowed to the operation's solids, the labels of their components
+        # (and of the fresh faces') are all it reads; else every face's.
+        comp = (cache.components_of(mesh, fresh_set) if scope is not None
+                else cache.components(mesh))
         want = {comp[f] for f in scope_faces
                 if f in comp and _coplanar_on(f, origin, normal, cache)}
         # A push welding a new wall onto a neighbouring solid must see both.
         want |= {comp[f] for f in fresh_set if f in comp}
-        packed = cache.packed(mesh, shadowed, want or None)
+        packed = cache.packed(mesh, shadowed, want or None, comp)
     rng = random.Random(54321)
 
     def _fnormal(f):
@@ -544,6 +711,31 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
     # face covering a both-sides region keeps its partition role.
     old_boundary_polys = _proj_polys(f for f in scope_faces
                                      if f not in fresh_set and not f.interior)
+    # The kept bases of earlier Ctrl-pushes: a strip that would go as inside
+    # the solid (below) but shares an edge with one of them carries that
+    # division on instead — the two cells the slab parts still meet there.
+    # Dropped, the slab was left alone under side faces that dissolved the
+    # crease it stands on, open on three edges, and the guard refused the
+    # push: a box divided with Ctrl, its first part pulled up, then the
+    # second part's top pulled up against it (or the first part's wall
+    # pushed out over it).
+    partition_segs = [
+        (to2d(e.a), to2d(e.b)) for e in scope_edges
+        if any(f.interior and f not in fresh_set for f in e.faces)
+        and _on_plane(e.a, origin, normal) and _on_plane(e.b, origin, normal)]
+
+    def _meets_partition(outer_xy, holes_xy) -> bool:
+        for loop in (outer_xy, *holes_xy):
+            n = len(loop)
+            for i in range(n):
+                a2, b2 = loop[i], loop[(i + 1) % n]
+                if (a2[0] - b2[0]) ** 2 + (a2[1] - b2[1]) ** 2 < _TOL * _TOL:
+                    continue
+                for c2, d2 in partition_segs:
+                    if ((_on_seg2(a2, c2, d2) and _on_seg2(b2, c2, d2))
+                            or (_on_seg2(c2, a2, b2) and _on_seg2(d2, a2, b2))):
+                        return True
+        return False
 
     # Group boundary regions by which side holds the material — each group is
     # unioned separately because its faces wind the other way (outward points
@@ -563,10 +755,14 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
     solid_by_side: dict = {True: [], False: []}  # material on +side / on -side
     partitions: list = []
     sheets: list = []
-    for outer, holes in regions_3d:
-        outer_xy = [to2d(p) for p in outer]
-        holes_xy = [[to2d(p) for p in h] for h in holes]
-        ip_xy = _region_test_point(outer_xy, holes_xy)
+    regions_xy = [([to2d(p) for p in outer],
+                   [[to2d(p) for p in h] for h in holes])
+                  for outer, holes in regions_3d]
+    # Every region's sample point in one native call; None = ask one by one.
+    test_points = _region_test_points(regions_xy)
+    for ri, (outer_xy, holes_xy) in enumerate(regions_xy):
+        ip_xy = (test_points[ri] if test_points is not None
+                 else _region_test_point(outer_xy, holes_xy))
         ip = to3d(ip_xy)
         mat_plus = ray_parity_outside(
             ip + normal * _SAMPLE_OFF, normal, None, rng,
@@ -589,6 +785,9 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
                         _poly_covers(fpoly, ip_xy) and fplus != plus
                         for fpoly, fplus in fresh_polys)
                         for poly, plus in old_boundary_polys)):
+                if partition_segs and _meets_partition(outer_xy, holes_xy):
+                    partitions.append((outer_xy, holes_xy))
+                    continue
                 # The strip is inside the solid now, and so is its outline:
                 # the old crease along its rim (a riser's top edge) is the
                 # op's seam from here on, free to dissolve when the next
@@ -643,11 +842,6 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
             if _on_plane(a3, origin, normal) and _on_plane(b3, origin, normal):
                 op_rim_segs.append((to2d(a3), to2d(b3)))
 
-    def _on_op_rim(e) -> bool:
-        ea, eb = to2d(e.a), to2d(e.b)
-        return any(_on_seg2(ea, a, b) and _on_seg2(eb, a, b)
-                   for a, b in op_rim_segs)
-
     def _parts_paint(e) -> bool:
         """The edge parts two faces painted differently: the line between
         two coloured quadrants, even where the push's rim runs along it.
@@ -656,16 +850,48 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
         attrs = [f.attrs or {} for f in e.faces]
         return any(a != attrs[0] for a in attrs[1:])
 
-    keep_segs: list = []
+    # Explicit boundaries of the moved cap remain separate selectable
+    # regions when it lands flush with a neighbouring face. These only
+    # constrain the union of surviving regions: they cannot retain a face
+    # classified as empty or recreate a collapsed internal wall.
+    #
+    # Only on the cap's OWN plane — the one plane that carries the whole
+    # rim. A single rim edge also lies on every plane it runs along: a
+    # door's sill lies on the floor. Kept there, it split the floor of a
+    # door pushed through its wall along the far face (a hair off true,
+    # #1076/#1094: 23 faces instead of 22) — that line was never a flush
+    # landing, just the cap's edge grazing another surface. On the cap's
+    # plane a through push or a collapse leaves the region inside the rim
+    # empty, so the rim bounds nothing kept and changes nothing; only a
+    # cap flush with a neighbour that survives there keeps its outline
+    # (Marco, 19-11: #864 goes into 0.6.3, as the reference behaves).
+    keep_segs = ([(to2d(a), to2d(b)) for a, b in keep_edges]
+                 if keep_edges and all(
+                     _on_plane(a, origin, normal)
+                     and _on_plane(b, origin, normal)
+                     for a, b in keep_edges)
+                 else [])
+    # The plane's edges in order: a crease is kept outright; a flat edge
+    # with faces is kept unless it lies on the op's rim — asked for all of
+    # them at once (one native call), then decided in the same order.
+    plane_segs: list = []
+    flat_edges: list = []       # the edge to ask about, or None for a crease
     for e in scope_edges:
         if not (_on_plane(e.a, origin, normal) and _on_plane(e.b, origin, normal)):
             continue
         if any(abs(QVector3D.dotProduct(_fnormal(f), normal)) < 0.999
                for f in e.faces):
-            keep_segs.append((to2d(e.a), to2d(e.b)))
-        elif op is not None and e.faces and (not _on_op_rim(e)
-                                             or _parts_paint(e)):
-            keep_segs.append((to2d(e.a), to2d(e.b)))
+            plane_segs.append((to2d(e.a), to2d(e.b)))
+            flat_edges.append(None)
+        elif op is not None and e.faces:
+            plane_segs.append((to2d(e.a), to2d(e.b)))
+            flat_edges.append(e)
+    on_op_rim = iter(_pairs_on_segs(
+        [s for s, e in zip(plane_segs, flat_edges) if e is not None],
+        op_rim_segs))
+    for seg, e in zip(plane_segs, flat_edges):
+        if e is None or not next(on_op_rim) or _parts_paint(e):
+            keep_segs.append(seg)
 
     result = []
     for mat_plus, regions in solid_by_side.items():
@@ -700,6 +926,22 @@ def rebuild_plane(mesh, origin: QVector3D, normal: QVector3D,
     return result
 
 
+def _donor_indices(faces_xy, donors):
+    """For each ``(outer, holes)`` of ``faces_xy``, the index of the first
+    of ``donors`` — ``(outer, holes, attrs)`` — whose polygon holds the
+    face's test point, ``-1`` for none: by the Rust kernel, or ``None`` when
+    it is off or abstains."""
+    if not topo_native.enabled("outline"):
+        return None
+    flat = _flat_loops(faces_xy)
+    dflat = _flat_loops((o, hs) for o, hs, _attrs in donors)
+    if flat is None or dflat is None:
+        return None
+    plan = topo_native.call("outline", "outline_donors", flat[1], flat[2],
+                            flat[3], dflat[1], dflat[2], dflat[3])
+    return None if plan is None else plan[1]
+
+
 def _coplanar_on(face, origin, normal, cache=None) -> bool:
     fn = face.normal().normalized() if cache is None else cache.normal(face)
     if abs(QVector3D.dotProduct(fn, normal)) <= 0.999:
@@ -729,7 +971,8 @@ def _canon_faces(faces_as_loops) -> frozenset:
 def apply_rebuild(mesh, origin: QVector3D, normal: QVector3D,
                   fresh=(), keep_mode: bool = False,
                   removing: bool = True, prune: bool = True,
-                  op=None, cache: Optional[RebuildCache] = None) -> bool:
+                  op=None, cache: Optional[RebuildCache] = None,
+                  keep_edges=()) -> bool:
     """Rebuild one plane of ``mesh`` in place: replace its coplanar faces with the
     deterministic solid faces from :func:`rebuild_plane`, and prune the edges left
     interior to the plane (a dissolved seam) that now border nothing. Returns
@@ -751,7 +994,7 @@ def apply_rebuild(mesh, origin: QVector3D, normal: QVector3D,
     keeps no inverse of its own."""
     normal = normal.normalized()
     rebuilt = rebuild_plane(mesh, origin, normal, fresh, keep_mode, removing,
-                            op, cache)
+                            op, cache, keep_edges)
     if rebuilt is None:
         return False
     scope = cache.scope(mesh) if cache is not None else None
@@ -780,12 +1023,22 @@ def apply_rebuild(mesh, origin: QVector3D, normal: QVector3D,
          [[to2d(p) for p in h] for h in f.holes], dict(f.attrs))
         for f in old if f.attrs
     ]
+    # Which donor each rebuilt face takes after, in one native call (the
+    # loops are positions, not mesh objects: asking before the faces exist
+    # changes nothing); None = found face by face below, as always.
+    donor_idx = _donor_indices(
+        [([to2d(p) for p in outer],
+          [[to2d(p) for p in h] for h in (holes or [])])
+         for outer, holes, _i in rebuilt], donors) if donors else None
     for f in old:
         mesh.remove_face(f)
-    for outer, holes, interior in rebuilt:
+    for fi, (outer, holes, interior) in enumerate(rebuilt):
         nf = mesh.add_face(outer, holes or None)
         nf.interior = interior
-        if donors:
+        if donor_idx is not None:
+            if donor_idx[fi] >= 0:
+                nf.attrs = dict(donors[donor_idx[fi]][2])
+        elif donors:
             ip = _region_test_point([to2d(p) for p in outer],
                                     [[to2d(p) for p in h] for h in (holes or [])])
             for o_xy, hs_xy, attrs in donors:

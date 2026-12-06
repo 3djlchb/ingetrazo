@@ -729,6 +729,8 @@ class Parsed:
             return ""
         if "{unit}" in self.error:
             return tr(self.error, unit=self.word)
+        if "{name}" in self.error:
+            return tr(self.error, name=self.word)
         return tr(self.error)
 
 
@@ -827,6 +829,8 @@ def parse(text: str, kind: str = "length", unit: str | None = None) -> Parsed:
     :data:`UNIT_CHOICES`), or the document's when ``unit`` is None. A unit
     of another kind is refused with a message: ``5 m²`` is not a length."""
     raw = plain_marks(text) if isinstance(text, str) else ""
+    if raw.lstrip().startswith("="):
+        return parse_expression(raw, kind, unit)
     offset = len(raw) - len(raw.lstrip())
     t = re.sub(r"\s+", " ", raw.strip().lower().translate(_MARKS))
     if not t:
@@ -891,6 +895,329 @@ def parse(text: str, kind: str = "length", unit: str | None = None) -> Parsed:
         total += num * row.factor
         previous = row.code
     return Parsed(value=sign * total)
+
+
+#: A fraction that carries its unit is ONE measurement inside a calculation:
+#: ``=3/4"+1"`` adds three quarters of an inch, it does not divide 3 by 4".
+_EXPR_FRACTION = re.compile(r"\d+(?: +\d+)?/\d+ *(?:[^\W\d_]+|[\"'°])")
+
+
+class _ExprError(Exception):
+    def __init__(self, message: str, position: int, word: str = "") -> None:
+        super().__init__(message)
+        self.message, self.position, self.word = message, position, word
+
+
+def _expr_tokens(text: str, base: int) -> list:
+    """``(kind, text, position)``: an operator or a parenthesis, or ``"q"``
+    with one measurement as typed (``1.20m``, ``5'3"``, ``45``)."""
+    tokens = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c in "+-*/()":
+            tokens.append((c, c, base + i))
+            i += 1
+            continue
+        m = _EXPR_FRACTION.match(text, i)
+        if m is not None:
+            tokens.append(("q", m.group(0), base + i))
+            i = m.end()
+            continue
+        j = i
+        while j < len(text) and text[j] not in "+-*/()":
+            j += 1
+        tokens.append(("q", text[i:j].rstrip(), base + i))
+        i = j
+    return tokens
+
+
+# ---- The model's variables (#630 follow-up) ---------------------------------
+#
+# «=ancho/2»: a measurement given a name once, in the model, and used by
+# that name in every calculation. Each is kept AS TYPED (``3.20m``, ``4``,
+# ``=ancho-2*muro``) in ``Scene.variables``, so it is read in the field's
+# kind whenever it is used: ``giro = 30°`` serves an angle field and is
+# refused, with its name, in a length one.
+
+#: A variable's name: a letter first, then letters, digits or ``_``.
+_VAR_NAME = re.compile(r"[^\W\d_]\w*")
+
+_SELF_LOOP = "The variable {name} depends on itself"
+
+
+def model_variables(scene=None) -> dict:
+    """The variables of ``scene`` (default: the bound one), ``{name:
+    text}`` in the order they were defined — or of a raw .igz payload
+    (a dict), validated: a pair that is not two strings, or whose name is
+    not one, is left out."""
+    if isinstance(scene, dict):
+        raw = scene.get("variables")
+    else:
+        src = _SCENE if scene is None else scene
+        raw = getattr(src, "variables", None) if src is not None else None
+    out = {}
+    if isinstance(raw, dict):
+        for name, text in raw.items():
+            if (isinstance(name, str) and isinstance(text, str)
+                    and not variable_name_error(name, out)):
+                out[name] = text
+    return out
+
+
+def variable_name_error(name: str, others=()) -> str:
+    """Why ``name`` cannot name a variable, or "" when it can. ``others``:
+    the names already taken (a name is the same whatever its case)."""
+    if not isinstance(name, str) or not name.strip():
+        return "Type a name"
+    if not _VAR_NAME.fullmatch(name):
+        return ("A name starts with a letter and has only letters, digits "
+                "and _")
+    if name.lower() in _ALIASES:
+        return "{name} is a unit: choose another name"
+    if name.lower() in {str(o).lower() for o in others}:
+        return "There is already a variable called {name}"
+    return ""
+
+
+def rename_variable(variables: dict, old: str, new: str) -> dict:
+    """``variables`` with ``old`` called ``new``, in its place, and every
+    calculation that read ``old`` reading ``new`` — renaming ``ancho`` to
+    ``luz`` keeps ``=ancho-2*muro`` meaning what it meant."""
+    word = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)", re.IGNORECASE)
+    out = {}
+    for key, text in variables.items():
+        if text.lstrip().startswith("="):
+            text = word.sub(lambda _m: new, text)
+        out[new if key.lower() == old.lower() else key] = text
+    return out
+
+
+def _find_variable(variables: dict, name: str):
+    low = name.lower()
+    for key, text in variables.items():
+        if key.lower() == low:
+            return key, text
+    return None
+
+
+def _variable_value(variables, name, where, kind, unit, visiting, memo):
+    """``(value, has_unit)`` of the variable ``name`` typed at ``where``.
+    ``memo`` keeps what each variable came to, so one read many times by
+    the others is worked out once."""
+    known = memo.get((name.lower(), kind, unit))
+    if known is not None:
+        return known
+    value = _work_out(variables, name, where, kind, unit, visiting, memo)
+    memo[(name.lower(), kind, unit)] = value
+    return value
+
+
+def _work_out(variables, name, where, kind, unit, visiting, memo):
+    found = _find_variable(variables, name)
+    if found is None:
+        raise _ExprError("Unknown variable: {name}", where, name)
+    key, text = found
+    if key.lower() in visiting:
+        raise _ExprError(_SELF_LOOP, where, key)
+    body = plain_marks(text).strip()
+    if body.startswith("="):
+        try:
+            return _evaluate(body[1:].translate(_MARKS), 1, kind, unit,
+                             variables, visiting | {key.lower()}, memo)
+        except _ExprError as e:
+            if e.message in (_SELF_LOOP, *_EXPECTED.values()):
+                raise _ExprError(e.message, where, e.word or key)
+            raise _ExprError("The variable {name} has an error", where, key)
+    if body and not re.search(r"[^\d\s.,/]", body):
+        v = _number(body.translate(_MARKS))
+        if v is None:
+            raise _ExprError("The variable {name} has an error", where, key)
+        return v, False
+    r = parse(body, kind, unit)
+    if r.ok:
+        return r.value, True
+    if r.error in _EXPECTED.values():
+        raise _ExprError(_EXPECTED[kind], where, key)
+    raise _ExprError("The variable {name} has an error", where, key)
+
+
+def read_variable(name: str, variables: dict | None = None,
+                  memo: dict | None = None):
+    """What the variable ``name`` holds, for the Variables panel: ``(kind,
+    value)`` — ``kind`` one of length, area, volume, angle, or "number" for
+    a plain number, ``value`` in the base unit — or ``(None, Parsed)`` with
+    the error. One ``memo`` may serve several names of the same
+    ``variables``."""
+    vs = model_variables() if variables is None else variables
+    memo = {} if memo is None else memo
+    found = _find_variable(vs, name)
+    if found is None:
+        return None, Parsed(error="Unknown variable: {name}", word=name)
+    key, text = found
+    body = plain_marks(text).strip()
+    last = None
+    for kind in ("length", "area", "volume", "angle"):
+        try:
+            if body.startswith("="):
+                # Its own calculation, read here for the reason it fails.
+                v, has_unit = _evaluate(body[1:].translate(_MARKS), 1, kind,
+                                        None, vs, frozenset({key.lower()}),
+                                        memo)
+            else:
+                v, has_unit = _variable_value(vs, key, 0, kind, None,
+                                              frozenset(), memo)
+        except _ExprError as e:
+            last = e
+            if e.message in _EXPECTED.values():
+                continue
+            break
+        except (OverflowError, RecursionError):
+            return None, Parsed(error="Not a number")
+        if not math.isfinite(v) or abs(v) > MAX_TYPED:
+            return None, Parsed(error="Not a number")
+        return (kind if has_unit else "number"), v
+    if last is not None and last.message in _EXPECTED.values():
+        return None, Parsed(error="The variable {name} has an error",
+                            word=name)
+    return None, Parsed(error=last.message, word=last.word)
+
+
+def _evaluate(body: str, base: int, kind: str, unit, variables, visiting,
+              memo):
+    """``(value, has_unit)`` of a calculation's text past its ``=``, which
+    starts at ``base`` in what was typed; :class:`_ExprError` if it is
+    not one."""
+    end = base + len(body.rstrip())
+    tokens = _expr_tokens(body, base)
+    if not tokens:
+        raise _ExprError("Type a calculation after =", base)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def measurement(txt, where):
+        if not re.search(r"[^\d\s./]", txt):
+            v = _number(txt)
+            if v is None:
+                raise _ExprError("Not a number", where)
+            return v, False
+        if _VAR_NAME.fullmatch(txt) and txt.lower() not in _ALIASES:
+            return _variable_value(variables, txt, where, kind, unit,
+                                   visiting, memo)
+        r = parse(txt, kind, unit)
+        if not r.ok:
+            raise _ExprError(r.error, where + r.position, r.word)
+        return r.value, True
+
+    def as_unit(v, has_unit):
+        return v if has_unit else v * _bare_factor(kind, unit)
+
+    def factor():
+        tok = peek()
+        if tok is None:
+            raise _ExprError("A number is missing", end)
+        if tok[0] in "+-":
+            take()
+            v, has_unit = factor()
+            return (-v if tok[0] == "-" else v), has_unit
+        if tok[0] == "(":
+            take()
+            v = expression()
+            close = peek()
+            if close is None or close[0] != ")":
+                raise _ExprError("A parenthesis is not closed", tok[2])
+            take()
+            return v
+        if tok[0] == "q":
+            take()
+            return measurement(tok[1], tok[2])
+        raise _ExprError("A number is missing", tok[2])
+
+    def term():
+        a, au = factor()
+        while peek() is not None and peek()[0] in "*/":
+            op = take()
+            b, bu = factor()
+            if op[0] == "*":
+                if au and bu:
+                    raise _ExprError(
+                        "Two measurements can't be multiplied: one must be "
+                        "a plain number", op[2])
+                a, au = a * b, au or bu
+            else:
+                if b == 0:
+                    raise _ExprError("Division by zero", op[2])
+                if bu and not au:
+                    raise _ExprError(
+                        "A plain number can't be divided by a measurement",
+                        op[2])
+                a, au = a / b, au and not bu
+        return a, au
+
+    def expression():
+        a, au = term()
+        while peek() is not None and peek()[0] in "+-":
+            op = take()
+            b, bu = term()
+            if au != bu:
+                a, b, au = as_unit(a, au), as_unit(b, bu), True
+            a = a + b if op[0] == "+" else a - b
+        return a, au
+
+    value, has_unit = expression()
+    tok = peek()
+    if tok is not None:
+        raise _ExprError("A parenthesis closes nothing" if tok[0] == ")"
+                         else "An operator is missing", tok[2])
+    return value, has_unit
+
+
+def parse_expression(text: str, kind: str = "length",
+                     unit: str | None = None,
+                     variables: dict | None = None) -> Parsed:
+    """A calculation typed after ``=`` (#630): ``=1.25*2+2.45/2``,
+    ``=(3-0.15*2)/4``, ``=1.20m+35cm``, ``=2*45cm``, ``=ancho/2``.
+
+    ``+ - * /`` and parentheses, with the usual precedence. Each measurement
+    may carry its unit, as in :func:`parse`; a number without one is in the
+    field's unit — unless it multiplies or divides a measurement, where it
+    is the plain number it reads as (``=2*45cm`` is 90 cm, not 2 m × 45
+    cm). Two measurements cannot be multiplied (that is an area, not a
+    length), and a measurement divided by another is a plain number. A
+    name is one of the model's variables (``variables``, default the bound
+    scene's: :func:`model_variables`), a measurement or a plain number as
+    it was defined. Read by a small parser of its own: nothing typed is
+    ever run as code."""
+    raw = plain_marks(text) if isinstance(text, str) else ""
+    start = len(raw) - len(raw.lstrip())
+    body = raw.strip()[1:].translate(_MARKS)
+    vs = model_variables() if variables is None else variables
+    try:
+        value, has_unit = _evaluate(body, start + 1, kind, unit, vs,
+                                    frozenset(), {})
+    except _ExprError as e:
+        return Parsed(error=e.message, position=e.position, word=e.word)
+    except (OverflowError, RecursionError):
+        return Parsed(error="Not a number", position=start)
+    value = value if has_unit else value * _bare_factor(kind, unit)
+    if not math.isfinite(value) or abs(value) > MAX_TYPED:
+        return Parsed(error="Not a number", position=start)
+    return Parsed(value=value)
+
+
+def is_expression(text: str) -> bool:
+    """Whether ``text`` is a calculation (it starts with ``=``, #630)."""
+    return isinstance(text, str) and text.lstrip().startswith("=")
 
 
 def parse_length_field(field: str):

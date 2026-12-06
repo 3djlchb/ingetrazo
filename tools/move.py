@@ -89,6 +89,10 @@ def gather_targets(ctx: ToolContext):
     return groups, _dedup(positions)
 
 
+#: The most edges a Ctrl-copy's ghost draws one by one.
+GHOST_EDGES = 4000
+
+
 def groups_ghost_segments(groups) -> list:
     """Every edge of ``groups`` as a world segment: the wireframe a Ctrl-copy
     previews. A component's geometry lives in the placements it holds, so the
@@ -97,15 +101,94 @@ def groups_ghost_segments(groups) -> list:
     asked for: on the first click of a plain move it built the whole group,
     seconds and gigabytes on a big one (#1092)."""
     from core.group import iter_placements
+    from core.lazy_mesh import plan_of
+
+    def edge_count(mesh):
+        plan = plan_of(mesh)
+        return len(mesh.edges) if plan is None else len(plan.edges)
+
+    pieces = [list(iter_placements(g)) for g in groups]
+    if sum(edge_count(pg.mesh) for ps in pieces for pg, _m in ps) > GHOST_EDGES:
+        return _big_ghost(pieces)
     segments = []
-    for group in groups:
-        for pg, xf in iter_placements(group):
+    for placements in pieces:
+        for pg, xf in placements:
             for e in pg.mesh.edges:
                 a, b = QVector3D(e.a), QVector3D(e.b)
                 if xf is not None:
                     a, b = xf.map(a), xf.map(b)
                 segments.append((a, b))
     return segments
+
+
+def _big_ghost(pieces) -> list:
+    """The ghost of more than ``GHOST_EDGES`` edges: the hard ones alone
+    (neither soft nor hidden) or, when they still are too many or a piece
+    has none, each group's box — one box for hundreds of groups. Every line is
+    painted again on each frame: a frame of 468 702 edges took sixteen
+    seconds (#1583). A mesh not built yet stays so."""
+    import numpy as np
+    from core.group import np_affine
+    from core.lazy_mesh import plan_of
+    meshes: dict = {}
+
+    def read(mesh):
+        """``(corners, hard edges as an (N, 2, 3) array)``, once per mesh."""
+        hit = meshes.get(id(mesh))
+        if hit is None:
+            plan = plan_of(mesh)
+            if plan is not None:
+                pts = plan.pos
+                hard = pts[plan.edges[~(plan.soft | plan.hidden)]]
+            else:
+                pts = np.array([v.position.toTuple() for v in mesh.vertices],
+                               dtype=np.float64).reshape((-1, 3))
+                hard = np.array([(e.a.toTuple(), e.b.toTuple())
+                                 for e in mesh.edges
+                                 if not (e.soft or e.hidden)],
+                                dtype=np.float64).reshape((-1, 2, 3))
+            lo, hi = ((pts.min(axis=0), pts.max(axis=0)) if len(pts)
+                      else (None, None))
+            hit = meshes[id(mesh)] = (lo, hi, hard)
+        return hit
+
+    def mapped(pts, m):
+        if m is None:
+            return pts
+        rot, trans = np_affine(m)
+        return pts @ rot.T + trans
+
+    def corners(lo, hi):
+        return np.array([(x, y, z) for x in (lo[0], hi[0])
+                         for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+
+    hard = [len(read(pg.mesh)[2]) for ps in pieces for pg, _m in ps
+            if read(pg.mesh)[0] is not None]
+    if min(hard, default=0) > 0 and sum(hard) <= GHOST_EDGES:
+        ends = np.concatenate([
+            mapped(read(pg.mesh)[2].reshape((-1, 3)), m)
+            for ps in pieces for pg, m in ps]).reshape((-1, 2, 3))
+        return [(QVector3D(*a), QVector3D(*b)) for a, b in ends.tolist()]
+    boxes = []
+    for placements in pieces:
+        root = placements[0][1]               # the box turns with its group
+        inverse, ok = root.inverted() if root is not None else (None, True)
+        if not ok:
+            root = inverse = None
+        ends = []
+        for pg, m in placements:
+            lo, hi, _hard = read(pg.mesh)
+            if lo is not None:
+                ends.append(mapped(mapped(corners(lo, hi), m), inverse))
+        if ends:
+            ends = np.concatenate(ends)
+            boxes.append(mapped(corners(ends.min(axis=0), ends.max(axis=0)), root))
+    if len(boxes) * 12 > GHOST_EDGES:
+        ends = np.concatenate(boxes)
+        boxes = [corners(ends.min(axis=0), ends.max(axis=0))]
+    sides = [(i, i ^ bit) for bit in (1, 2, 4) for i in range(8) if not i & bit]
+    return [(QVector3D(*box[i]), QVector3D(*box[k]))
+            for box in (b.tolist() for b in boxes) for i, k in sides]
 
 
 def gather_dimensions(ctx: ToolContext, groups, verts) -> dict:
@@ -227,6 +310,15 @@ def gather_images(ctx: ToolContext):
 
 #: How near (px) the cursor must come to a rotation grip to take it.
 GRIP_PX = 9.0
+#: A grip nearer than this (px) to its face's centre on screen is not
+#: offered: the face is too small to turn by its grips without stealing
+#: every click meant to Move it.
+GRIP_MIN_PX = 12.0
+#: A grip reaches at most this fraction of its distance to the face centre.
+GRIP_REACH = 1.0 / 3.0
+#: With an axis locked, a drag shorter than this (px) is no drag: a typed
+#: distance then goes the axis's positive way.
+LOCK_DRAG_PX = 3.0
 #: Where the four grips of a face sit: this fraction of the face's size
 #: from its centre, along each of its two directions.
 GRIP_SPREAD = 0.3
@@ -407,9 +499,87 @@ class _MoveCopiesCommand(CompoundCommand):
         scene.bump_view()
 
 
+
+def begin_verts_preview_for(begin, verts, groups):
+    """``begin`` (a viewport's ``begin_verts_preview``) for ``verts``, and
+    for the objects ``groups`` grabbed with them when there are any — a
+    mixed drag previews both or neither (None: the live drag stays).
+    Move, Rotate and Scale share it."""
+    if groups:
+        return begin(verts, list(groups))
+    return begin(verts)
+
+
+def faces_on_verts(tool) -> set:
+    """``id`` of every face with a corner on one of ``tool._verts`` —
+    what a vertex drag bends or carries. Kept per grabbed list: the snap
+    asks several times a frame."""
+    verts = tool._verts
+    memo = getattr(tool, "_faces_on_memo", None)
+    if memo is not None and memo[0] is verts:
+        return memo[1]
+    out = {id(f) for v in verts for e in getattr(v, "edges", ())
+           for f in e.faces}
+    tool._faces_on_memo = (verts, out)
+    return out
+
+
+class _MovedFaces:
+    """The faces a vertex drag stretches (``shown``, mesh faces), each
+    corner in ``moving`` (vertex ids) moved by ``d`` — or, given ``m`` (a
+    Rotate's ``QMatrix4x4``), placed at ``m.map`` of where it is: what
+    :meth:`MoveTool.preview_faces` (and Rotate's) draws. A sequence of
+    ``core.geometry.Face`` built on first walk — as the tools always built
+    them — while ``moved_parts`` hands the viewport what its engine bakes
+    them from without (``Viewport._bake_preview_moved_native``)."""
+
+    __slots__ = ("shown", "moving", "paint", "d", "m", "_faces")
+
+    def __init__(self, shown, moving, paint, d, m=None) -> None:
+        self.shown = shown
+        self.moving = moving
+        self.paint = paint
+        self.d = d
+        self.m = m
+        self._faces = None
+
+    @property
+    def moved_parts(self):
+        return self.shown, self.moving, self.paint, self.d, self.m
+
+    def faces(self) -> list:
+        out = self._faces
+        if out is None:
+            from core.geometry import Face as GeomFace
+            from core.materials import effective_attrs
+            d, m, moving, paint = self.d, self.m, self.moving, self.paint
+            if m is not None:
+                def at(v):
+                    return m.map(v.position) if id(v) in moving else v.position
+            else:
+                def at(v):
+                    return v.position + d if id(v) in moving else v.position
+            out = self._faces = [GeomFace(
+                [at(v) for v in f.loop],
+                [[at(v) for v in h] for h in f.hole_loops],
+                attrs=effective_attrs(f.attrs, paint) or None)
+                for f in self.shown]
+        return out
+
+    def __len__(self) -> int:
+        return len(self.shown)
+
+    def __iter__(self):
+        return iter(self.faces())
+
+    def __getitem__(self, i):
+        return self.faces()[i]
+
+
 class MoveTool(Tool):
     name = "Move"
     shortcut = "M"
+    option_copies = True
     description = (
         "Move the selection, or what you click, to a new place; Ctrl "
         "leaves a copy behind.")
@@ -447,6 +617,8 @@ class MoveTool(Tool):
         self._groups: list[Group] = []         # whole groups being moved
         self._splanes: list = []               # section planes being moved
         self._images: list = []                # reference images being moved
+        # The wall grabbed windows and doors slide on (#1272), or None.
+        self._glide = None
         self._labels: list[TextLabel] = []     # leader texts whose label moves
         self._moved_guides: list[Guide] = []         # construction guides being moved
         self._dims: dict = {}                  # dimension → "line" | "rigid"
@@ -606,6 +778,11 @@ class MoveTool(Tool):
             # (or onto) a coincident vertex never drags the innocent one along.
             self._verts = verts
             self._vp_preview = False
+            self._glide = self._glide_plane(viewport)
+            if self._glide is not None:
+                from core.i18n import tr
+                viewport.flash_status(tr(
+                    "Sliding on the wall: hold Alt to move it freely"), 4000)
             if (self._groups and not self._verts and not self._positions):
                 # Groups-only drag: viewport-side preview — the caches
                 # freeze and the movers render from one-time scratch VBOs
@@ -615,9 +792,80 @@ class MoveTool(Tool):
                 if begin is not None:
                     begin(self._groups)
                     self._vp_preview = True
+            elif self._verts:
+                # Vertices of a big open group, or of the big loose model —
+                # with objects grabbed too, or not (a mixed drag: the
+                # objects ride the same offset, ~0.3 s a frame re-walking
+                # the loose model before, 21-11). Either all of it previews
+                # or none of it does: the live drag stays for the whole.
+                # The same viewport-side preview — the rest of the mesh
+                # baked once, what rides the drag drawn at the offset, the
+                # faces it stretches drawn moved here (preview_faces). A
+                # frame re-baked the whole open group before (~0.4 s, night
+                # of 18-11), or re-walked the whole loose model (~0.33 s
+                # for 6 400 faces, 21-11).
+                begin = getattr(viewport, "begin_verts_preview", None)
+                got = (begin_verts_preview_for(begin, self._verts, self._groups)
+                       if begin is not None else None)
+                if got is not None:
+                    self._bent_faces, _e, self._bent_paint = got
+                    self._vp_preview = True
             self._gather_copy_entities(ctx)
             return
-        self._commit(viewport, ctx.world - self.grab)
+        self._commit(viewport, self._glided(ctx) - self.grab)
+
+    # ---- Sliding on the wall (#1272) ------------------------------------------
+    def _glide_plane(self, viewport):
+        """``(point, normal)`` of the wall the grabbed windows and doors cut
+        — they slide on it instead of flying off with the cursor — or None.
+        Only when everything grabbed is a «Cut opening» container that sits
+        on a wall now, all of them on parallel walls."""
+        if (not self._groups or self._positions or self._labels
+                or self._moved_guides or self._dims or self._splanes
+                or self._images):
+            return None
+        from core import openings
+        normal = None
+        for g in self._groups:
+            rec = openings.made(g)
+            if not openings.wants_opening(g) or not rec or not rec.get("a"):
+                return None
+            fp = openings.footprint(g)
+            if fp is None:
+                return None
+            n = openings._normal(fp)
+            if normal is None:
+                normal = n
+            elif abs(QVector3D.dotProduct(n, normal)) < 0.999:
+                return None
+        return QVector3D(self.grab), normal
+
+    def _glided(self, ctx: ToolContext) -> QVector3D:
+        """The cursor's point, read on the wall the windows slide on: the
+        line of sight through the snapped point meets the wall's plane. Alt
+        held, or nothing sliding: the point as it is."""
+        glide = getattr(self, "_glide", None)
+        if glide is None or (ctx.modifiers & Qt.AltModifier):
+            return ctx.world
+        origin, n = glide
+        p = QVector3D(ctx.world)
+        cam = getattr(ctx.viewport, "camera", None)
+        direction = None
+        if cam is not None:
+            try:
+                if getattr(cam, "perspective", True):
+                    direction = p - cam.eye()
+                else:
+                    direction = cam.target - cam.eye()
+            except Exception:
+                direction = None
+        off = QVector3D.dotProduct(origin - p, n)
+        if direction is not None and direction.length() > 1e-9:
+            d = direction.normalized()
+            along = QVector3D.dotProduct(d, n)
+            if abs(along) > 0.05:
+                return p + d * (off / along)
+        return p + n * off          # looking along the wall: straight onto it
 
     def on_hover(self, ctx: ToolContext) -> None:
         if self._grip_rot is not None:
@@ -625,9 +873,10 @@ class MoveTool(Tool):
             return
         if self.start_point is None:
             self._track_grips(ctx)
-        self.hover_point = ctx.world
+        world = self._glided(ctx) if self.grab is not None else ctx.world
+        self.hover_point = world
         if self.grab is not None and not self._copy:
-            self._apply_preview(ctx.viewport, ctx.world - self.grab)
+            self._apply_preview(ctx.viewport, world - self.grab)
         ctx.viewport.update()
 
     def value_is_unitless(self) -> bool:
@@ -653,14 +902,43 @@ class MoveTool(Tool):
                 return False  # 2-tuple is a rectangle's W×H, not a move delta
             delta = QVector3D(value[0], value[1], value[2])
         else:
-            if self.hover_point is None:
-                return False
-            direction = self.hover_point - self.grab
+            direction = (self.hover_point - self.grab
+                         if self.hover_point is not None else QVector3D())
+            lock = getattr(viewport, "axis_lock", None)
+            if lock is not None and self._drag_px(viewport) < LOCK_DRAG_PX:
+                # A hand never holds the mouse dead still: a drag of a
+                # pixel or two picked the way at random (minipc 27-11:
+                # «2» went to +X four times and to −X three). Below
+                # LOCK_DRAG_PX it counts as no drag at all.
+                direction = QVector3D()
             if direction.length() < 1e-9:
-                return False
+                # The cursor has not left the grab point, but an arrow key
+                # locked an axis: that axis is the direction, positive way
+                # (minipc 27-11: «with the axis locked and 0 m dragged,
+                # Move ignores the typed distance»). A negative value goes
+                # the other way, as on any axis.
+                lock = getattr(viewport, "axis_lock", None)
+                if lock is None:
+                    return False
+                from core.axes import AXES
+                direction = QVector3D(AXES[lock])
             delta = direction.normalized() * value
         self._commit(viewport, delta)
         return True
+
+    def _drag_px(self, viewport) -> float:
+        """How far (px) the cursor has gone on screen from the grab point;
+        infinite when it cannot be told (no projection), so a real drag is
+        never mistaken for none."""
+        if self.hover_point is None or self.grab is None:
+            return 0.0
+        w2p = getattr(viewport, "_world_to_pixel", None)
+        if w2p is None:
+            return float("inf")
+        a, b = w2p(self.grab), w2p(self.hover_point)
+        if a is None or b is None:
+            return float("inf")
+        return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
 
     def array_pending(self, viewport) -> bool:
         """Whether a copy was just made, so «3x» / «/3» would lay an array:
@@ -716,7 +994,15 @@ class MoveTool(Tool):
         else:
             deltas = [delta * float(k) for k in range(1, count + 1)]
         viewport.history.undo()
-        cmd = last["build"](deltas)
+        cmd = None
+        if last.get("live"):
+            # Groups only: the array stays live — one container that
+            # remembers the count and the step, editable in Entity Info.
+            from core.array import make_array, move_recipe
+            cmd = make_array(viewport, last["live"],
+                             move_recipe(delta, count, mode))
+        if cmd is None:
+            cmd = last["build"](deltas)
         if cmd is None:
             self._last = None
             return False
@@ -756,6 +1042,32 @@ class MoveTool(Tool):
             d = self.hover_point - self.grab
             segments.extend((a + d, b + d) for a, b in self._base_segments)
         return segments
+
+    def preview_faces(self):
+        """Mid vertex drag (see begin_verts_preview): the faces it
+        stretches, drawn where they are going — with their own look. A
+        :class:`_MovedFaces`, made once per offset: the viewport's engine
+        bakes it from arrays packed at the grab, and only Python's bake
+        walks the faces it builds."""
+        bent = getattr(self, "_bent_faces", None)
+        if not bent or not getattr(self, "_vp_preview", False):
+            return []
+        # Copy mode: the original stays — the bent faces where they are
+        # (the offset is parked at zero), or they left a hole in the model.
+        d = self._preview_delta
+        key = (id(bent), d.x(), d.y(), d.z())
+        memo = getattr(self, "_moved_memo", None)
+        if memo is not None and memo[0] == key and memo[1] is bent:
+            return memo[2]
+        parts = getattr(self, "_moved_parts", None)
+        if parts is None or parts[0] is not bent:
+            shown = [f for f in bent if not f.attrs.get("hidden")]
+            parts = self._moved_parts = (
+                bent, shown, frozenset(id(v) for v in self._verts))
+        out = _MovedFaces(parts[1], parts[2],
+                          getattr(self, "_bent_paint", None), QVector3D(d))
+        self._moved_memo = (key, bent, out)
+        return out
 
     def value_label(self):
         if self._grip_rot is not None:
@@ -907,12 +1219,26 @@ class MoveTool(Tool):
 
     def _grip_under(self, w2p, x: float, y: float):
         best, best_d = None, GRIP_PX
-        for i, (pos, _c, _n) in enumerate(self._grips):
+        for i, (pos, centre, _n) in enumerate(self._grips):
             p = w2p(pos)
             if p is None:
                 continue
+            # On a box small on screen the grips sit a few pixels from
+            # their face's centre, and at a fixed GRIP_PX they covered the
+            # whole face: a click meant to Move took a grip and turned the
+            # box (minipc 27-11). A grip reaches at most a third of its
+            # distance to the face centre, which leaves the middle of the
+            # face to Move; one closer than GRIP_MIN_PX to the centre (a
+            # face under ~40 px) is not offered at all.
+            c = w2p(centre)
+            reach = GRIP_PX
+            if c is not None:
+                to_centre = ((p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2) ** 0.5
+                if to_centre < GRIP_MIN_PX:
+                    continue
+                reach = min(GRIP_PX, GRIP_REACH * to_centre)
             d = ((p[0] - x) ** 2 + (p[1] - y) ** 2) ** 0.5
-            if d <= best_d:
+            if d <= reach and d <= best_d:
                 best, best_d = i, d
         return best
 
@@ -949,10 +1275,14 @@ class MoveTool(Tool):
         from PySide6.QtCore import QPointF
         from PySide6.QtGui import QColor, QPen
         red = QColor(220, 40, 40)
-        for i, (pos, _c, _n) in enumerate(self._grips):
+        for i, (pos, centre, _n) in enumerate(self._grips):
             p = viewport._world_to_pixel(pos)
             if p is None:
                 continue
+            c = viewport._world_to_pixel(centre)
+            if c is not None and ((p[0] - c[0]) ** 2
+                                  + (p[1] - c[1]) ** 2) ** 0.5 < GRIP_MIN_PX:
+                continue                     # not offered (_grip_under)
             hot = i == self._hot_grip
             r = 6.0 if hot else 4.0
             painter.setPen(QPen(red, 3.0 if hot else 2.0))
@@ -1096,7 +1426,9 @@ class MoveTool(Tool):
                     cmds.append(AddEdgeCommand(
                         e.a + d, e.b + d,
                         soft=soft or None,
-                        curve=id_map.get(curve), layer=layer))
+                        curve=id_map.get(curve),
+                        polygon=getattr(e, "polygon", False) or None,
+                        layer=layer))
                 if planned:
                     cmds.append(_PlannedWhenRun(planned))
             if not cmds:
@@ -1210,7 +1542,14 @@ class MoveTool(Tool):
                 viewport.history.execute(cmd)
                 # Right after the copy, "3x" / "/3" make an array.
                 self._last = {"cmd": cmd, "build": build,
-                              "delta": QVector3D(delta)}
+                              "delta": QVector3D(delta),
+                              # Groups and nothing else: «3x» makes a
+                              # live array of them (core/array.py).
+                              "live": (list(self._groups)
+                                       if not (self._sel_faces
+                                               or self._sel_edges
+                                               or self._moved_guides)
+                                       else None)}
             self._reset()
             viewport.update()
             return
@@ -1268,10 +1607,14 @@ class MoveTool(Tool):
         self._dims = {}
         self._splanes = []
         self._images = []
+        self._glide = None
         self._preview_delta = QVector3D(0.0, 0.0, 0.0)
         self._sel_faces = []
         self._sel_edges = []
         self._base_segments = []
         self._groups_ghost_due = False
         self._vp_preview = False
+        self._bent_faces = []
+        self._moved_parts = None
+        self._moved_memo = None
         self._copy = False      # the Ctrl modifier arms ONE operation

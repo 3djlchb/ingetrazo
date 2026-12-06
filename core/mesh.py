@@ -24,6 +24,7 @@ into the running app yet.
 """
 from __future__ import annotations
 
+import gc
 from typing import Iterable, Optional
 
 from PySide6.QtGui import QVector3D
@@ -55,6 +56,91 @@ def _key(p: QVector3D) -> tuple[int, int, int]:
     return (round(x * _KEY_SCALE),
             round(y * _KEY_SCALE),
             round(z * _KEY_SCALE))
+
+
+def _cells_beside_held(keys, reg, offsets) -> list:
+    """Indices (sorted) of the ``keys`` with a cell held in ``reg`` among
+    their ``offsets`` — the only vertices the cross-cell weld may move."""
+    import numpy as np
+    held = list(reg.keys())
+    if not held:
+        return []
+    k = np.asarray(keys, dtype=np.int64).reshape(-1, 3)
+    h = np.asarray(held, dtype=np.int64).reshape(-1, 3)
+    lo = np.minimum(k.min(axis=0), h.min(axis=0)) - 1
+    span = np.maximum(k.max(axis=0), h.max(axis=0)) - lo + 2
+    if float(span[0]) * float(span[1]) * float(span[2]) >= 2.0 ** 62:
+        # Too far apart to code a cell in one integer: every vertex.
+        return list(range(len(keys)))
+    s1, s2 = int(span[1]) * int(span[2]), int(span[2])
+
+    def code(a):
+        a = a - lo
+        return a[:, 0] * s1 + a[:, 1] * s2 + a[:, 2]
+
+    held_codes = np.unique(code(h))
+    mine = code(k)
+    near = np.zeros(len(keys), dtype=bool)
+    for dx, dy, dz in offsets:
+        q = mine + (dx * s1 + dy * s2 + dz)
+        j = np.searchsorted(held_codes, q)
+        j[j >= len(held_codes)] = len(held_codes) - 1
+        near |= held_codes[j] == q
+    return np.flatnonzero(near).tolist()
+
+
+def _weld_candidates(keys):
+    """Which distinct cells touch another cell in the batch (26 neighbours).
+
+    Compress each axis, keeping a gap of two for every gap larger than one:
+    adjacency is unchanged, but the packed keys fit in int64 for far larger
+    coordinate ranges. Two padding cells prevent carries between axes from
+    looking like neighbours. Each positive offset finds both ends of a pair,
+    so thirteen integer searches replace twenty-six three-axis searches.
+    """
+    import numpy as np
+
+    candidate = np.zeros(len(keys), dtype=bool)
+    if len(keys) < 2:
+        return candidate
+    codes, spans = [], []
+    for axis in keys.T:
+        values, inverse = np.unique(axis, return_inverse=True)
+        steps = np.ones(len(values), dtype=np.int64)
+        steps[0] = 0
+        steps[1:] += np.diff(values) != 1
+        ranks = steps.cumsum()
+        codes.append(ranks[inverse])
+        spans.append(int(ranks[-1]) + 3)
+    nx, ny, nz = spans
+    if nx * ny * nz > np.iinfo(np.int64).max:
+        # An exceptionally large batch: use unbounded integers, never wrap
+        # a packed key and change the set (and thus the vertex order).
+        codes = [c.astype(object) for c in codes]
+    packed = (codes[0] * ny + codes[1]) * nz + codes[2]
+    order = np.argsort(packed)
+    ordered = packed[order]
+    for dx in (0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                offset = (dx * ny + dy) * nz + dz
+                if offset <= 0:
+                    continue
+                indices = np.searchsorted(ordered, ordered + offset)
+                src = np.flatnonzero(indices < len(ordered))
+                dst = indices[src]
+                hit = ordered[dst] == ordered[src] + offset
+                candidate[order[src[hit]]] = True
+                candidate[order[dst[hit]]] = True
+    return candidate
+
+
+def edge_material_key(a, b) -> tuple:
+    """Stable, direction-independent key for sparse serialized edge paint."""
+    def point(value):
+        coords = value.toTuple() if hasattr(value, "toTuple") else value
+        return tuple(round(float(c) * _KEY_SCALE) for c in coords)
+    return tuple(sorted((point(a), point(b))))
 
 
 class Vertex:
@@ -92,7 +178,7 @@ class Edge:
     """
 
     __slots__ = ("v0", "v1", "faces", "soft", "curve", "layer",
-                 "hidden")
+                 "hidden", "material", "polygon")
 
     def __init__(self, v0: Vertex, v1: Vertex) -> None:
         self.v0 = v0
@@ -105,6 +191,9 @@ class Edge:
         # as a line nor as a profile/silhouette (imported foliage cards —
         # the leaf's outline is its texture mask, not its quad).
         self.hidden: bool = False
+        # Independent edge paint. Unpainted edges keep None and inherit a
+        # container's material only in the By material display mode.
+        self.material: dict | None = None
         # Layer / tag name (None = default layer).
         self.layer = None
         # Segments of one drawn curve (circle/arc) share a ``curve`` id, so
@@ -112,6 +201,11 @@ class Edge:
         # ``None`` for a plain edge. A split just leaves each side's segments with
         # the same id → the pieces select as separate arcs.
         self.curve: int | None = None
+        # The curve is a POLYGON (drawn by the Polygon tool), not a circle or
+        # an arc: it selects whole like one, but Push/Pull keeps the sides of
+        # its prism hard — a 12-sided prism is a prism, not a cylinder
+        # (#1547). Only meaningful together with ``curve``.
+        self.polygon: bool = False
 
     # Position accessors keep parity with the legacy ``Edge.a`` / ``Edge.b`` so
     # read-only consumers (render, bounds) port with minimal churn.
@@ -154,14 +248,17 @@ PAINT_KEYS = ("color", "mat", "texture", "opacity")
 #: Marco hid an edge, grouped the drawing, and the edge came back (2026-09-10)
 #: because ``hidden`` was added to ``Edge`` later and only some of the copies
 #: learned about it. Adding a flag here now teaches every one of them at once.
-EDGE_FLAG_NAMES = ("soft", "curve", "layer", "hidden")
-EDGE_FLAG_DEFAULTS = (False, None, None, False)
+EDGE_FLAG_NAMES = ("soft", "curve", "layer", "hidden", "material", "polygon")
+EDGE_FLAG_DEFAULTS = (False, None, None, False, None, False)
 
 
 def edge_flags(edge) -> tuple:
     """The edge's flags as a tuple, ready to travel with its coordinates."""
-    return tuple(getattr(edge, name, default)
-                 for name, default in zip(EDGE_FLAG_NAMES, EDGE_FLAG_DEFAULTS))
+    import copy
+    return tuple(copy.deepcopy(value) if name == "material" and value else value
+                 for name, value in ((name, getattr(edge, name, default))
+                                     for name, default in
+                                     zip(EDGE_FLAG_NAMES, EDGE_FLAG_DEFAULTS)))
 
 
 def edge_is_plain(edge) -> bool:
@@ -172,7 +269,31 @@ def edge_is_plain(edge) -> bool:
 def stamp_edge_flags(edge, flags) -> None:
     """Put back what :func:`edge_flags` took."""
     for name, value in zip(EDGE_FLAG_NAMES, flags):
+        if name == "material" and value:
+            import copy
+            value = copy.deepcopy(value)
         setattr(edge, name, value)
+
+
+def _newell_normal(loop: list[Vertex]) -> QVector3D:
+    """Accumulate Newell's area-weighted normal in double precision."""
+    if not loop:
+        return QVector3D()
+
+    first_x, first_y, first_z = loop[0].position.toTuple()
+    x0, y0, z0 = first_x, first_y, first_z
+    nx = ny = nz = 0.0
+    for i in range(1, len(loop)):
+        x1, y1, z1 = loop[i].position.toTuple()
+        nx += (y0 - y1) * (z0 + z1)
+        ny += (z0 - z1) * (x0 + x1)
+        nz += (x0 - x1) * (y0 + y1)
+        x0, y0, z0 = x1, y1, z1
+
+    # Close the loop with the coordinates already read for its first vertex.
+    return QVector3D(nx + (y0 - first_y) * (z0 + first_z),
+                     ny + (z0 - first_z) * (x0 + first_x),
+                     nz + (x0 - first_x) * (y0 + first_y))
 
 
 class Face:
@@ -228,18 +349,7 @@ class Face:
         computes in float64 from the same vertices (Marco's pool: every
         horizontal countertop, floor and slab of the .skp). Doubles make
         a constant-z face exactly vertical, like the writer's own plane."""
-        loop = self.loop
-        count = len(loop)
-        nx = ny = nz = 0.0
-        for i in range(count):
-            curr = loop[i].position
-            nxt = loop[(i + 1) % count].position
-            x0, y0, z0 = curr.x(), curr.y(), curr.z()
-            x1, y1, z1 = nxt.x(), nxt.y(), nxt.z()
-            nx += (y0 - y1) * (z0 + z1)
-            ny += (z0 - z1) * (x0 + x1)
-            nz += (x0 - x1) * (y0 + y1)
-        return QVector3D(nx, ny, nz)
+        return _newell_normal(self.loop)
 
     def normal(self) -> QVector3D:
         if len(self.loop) < 3:
@@ -276,19 +386,8 @@ class Face:
             return 0.0
         area = self.area()
         for hole in self.hole_loops:
-            count = len(hole)
-            if count < 3:
-                continue
-            nx = ny = nz = 0.0
-            for i in range(count):
-                curr = hole[i].position
-                nxt = hole[(i + 1) % count].position
-                x0, y0, z0 = curr.x(), curr.y(), curr.z()
-                x1, y1, z1 = nxt.x(), nxt.y(), nxt.z()
-                nx += (y0 - y1) * (z0 + z1)
-                ny += (z0 - z1) * (x0 + x1)
-                nz += (x0 - x1) * (y0 + y1)
-            area -= 0.5 * QVector3D(nx, ny, nz).length()
+            if len(hole) >= 3:
+                area -= 0.5 * _newell_normal(hole).length()
         return max(area, 0.0)
 
     def centroid(self) -> QVector3D:
@@ -421,15 +520,17 @@ class Mesh:
         _CURVE_COUNTER += 1
         return cid
 
-    def tag_curve(self, loop_points, closed: bool = True) -> int | None:
+    def tag_curve(self, loop_points, closed: bool = True,
+                  polygon: bool = False) -> int | None:
         """Mark every edge lying along the drawn ``loop_points`` path as one
         curve (a fresh id), so selecting any segment selects the whole circle/arc.
         Robust to splits: an edge is tagged when both its endpoints fall on one
         of the loop's segments, so a segment split by crossing geometry still has
-        all its pieces tagged. Returns the id, or ``None`` if nothing matched."""
+        all its pieces tagged. Returns the id, or ``None`` if nothing matched.
+        ``polygon`` marks it a polygon rather than a circle (#1547)."""
         self._chunk_dirty = True
         self._mut_serial += 1
-        from core.topology import _point_on_seg_incl
+        from core.topology import _SPLIT_TOLERANCE, _point_on_seg_incl
         global _CURVE_COUNTER
         pts = list(loop_points)
         if len(pts) < 2:
@@ -439,13 +540,29 @@ class Mesh:
         if closed:
             pairs.append((pts[-1], pts[0]))
         tagged = False
+        # Only edges inside the loop's padded box can lie on it: testing
+        # every edge of the mesh against every segment took 0.86 s for one
+        # circle on a 10k-face model (profile 28-11). The pad covers the
+        # test's reach (its t slack grows with the segment's length).
+        longest = max((pb - pa).length() for pa, pb in pairs)
+        pad = 1e-3 + 2.0 * _SPLIT_TOLERANCE * (1.0 + longest)
+        xs = [p.x() for p in pts]
+        ys = [p.y() for p in pts]
+        zs = [p.z() for p in pts]
+        x0, x1 = min(xs) - pad, max(xs) + pad
+        y0, y1 = min(ys) - pad, max(ys) + pad
+        z0, z1 = min(zs) - pad, max(zs) + pad
         for e in self.edges:
             if e.curve is not None:
                 continue
             a, b = e.a, e.b
+            if not (x0 <= a.x() <= x1 and y0 <= a.y() <= y1
+                    and z0 <= a.z() <= z1):
+                continue
             for pa, pb in pairs:
                 if _point_on_seg_incl(a, pa, pb) and _point_on_seg_incl(b, pa, pb):
                     e.curve = cid
+                    e.polygon = bool(polygon)
                     tagged = True
                     break
         if tagged:
@@ -460,8 +577,9 @@ class Mesh:
             return [edge]
         return [e for e in self.edges if e.curve == cid]
 
-    def resplit_curves(self) -> None:
-        """Re-partition curve ids into contiguous contours.
+    def resplit_curves(self, only=None) -> None:
+        """Re-partition curve ids into contiguous contours (every curve, or
+        just the ids in ``only``).
 
         A curve breaks where its own connectivity isn't a simple chain
         (curve-degree ≠ 2), or where other geometry attaches IN ITS PLANE (a
@@ -476,7 +594,7 @@ class Mesh:
         global _CURVE_COUNTER
         by_id: dict[int, list[Edge]] = {}
         for e in self.edges:
-            if e.curve is not None:
+            if e.curve is not None and (only is None or e.curve in only):
                 by_id.setdefault(e.curve, []).append(e)
         for cid, edges in by_id.items():
             eset = set(edges)
@@ -696,8 +814,10 @@ class Mesh:
         if not len(pos):
             return [], np.empty(0, dtype=np.int64)
         keys = np.round(pos * _KEY_SCALE).astype(np.int64)
-        view = np.ascontiguousarray(keys).view(
-            [("x", "<i8"), ("y", "<i8"), ("z", "<i8")]).reshape(-1)
+        # Byte records group equal int64 triples without the field-by-field
+        # structured sort. Only equality matters: first occurrence restores
+        # the cell order below, regardless of the byte sort's ordering.
+        view = np.ascontiguousarray(keys).view("V24").reshape(-1)
         uview, first, inverse = np.unique(
             view, return_index=True, return_inverse=True)
         order = np.argsort(first, kind="stable")
@@ -707,39 +827,7 @@ class Mesh:
         first = first[order]
         ukeys = keys[first]                    # unique cells, creation order
         nu = len(first)
-        # Which unique cells have a neighbouring cell in the batch? Dense
-        # per-axis ranks make the 26 membership tests plain int64
-        # searchsorted (structured-dtype searchsorted is far slower).
-        ax = [np.unique(ukeys[:, c]) for c in range(3)]
-        nx, ny, nz = (len(a) + 2 for a in ax)  # +2: room for absent ±1 ranks
-        def _pack(k3):
-            out = np.empty(len(k3), dtype=np.int64)
-            ok = np.ones(len(k3), dtype=bool)
-            acc = np.zeros(len(k3), dtype=np.int64)
-            for c, n in ((0, nx), (1, ny), (2, nz)):
-                i = np.searchsorted(ax[c], k3[:, c])
-                good = (i < len(ax[c]))
-                i_clip = np.minimum(i, len(ax[c]) - 1)
-                good &= ax[c][i_clip] == k3[:, c]
-                ok &= good
-                acc = acc * n + i_clip
-            out[:] = acc
-            return out, ok
-        upacked, _ = _pack(ukeys)
-        usorted = np.sort(upacked)
-        candidate = np.zeros(nu, dtype=bool)
-        offs = [(dx, dy, dz)
-                for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
-                if (dx, dy, dz) != (0, 0, 0)]
-        shifted = np.empty_like(ukeys)
-        for d in offs:
-            shifted[:, 0] = ukeys[:, 0] + d[0]
-            shifted[:, 1] = ukeys[:, 1] + d[1]
-            shifted[:, 2] = ukeys[:, 2] + d[2]
-            q, ok = _pack(shifted)
-            i = np.searchsorted(usorted, q)
-            i_clip = np.minimum(i, nu - 1)
-            candidate |= ok & (usorted[i_clip] == q)
+        candidate = _weld_candidates(ukeys)
         if self._registry:
             # Pre-existing vertices can also satisfy a probe: any batch cell
             # whose 3×3×3 neighbourhood touches a registered cell is a
@@ -850,6 +938,11 @@ class Mesh:
                     e.soft = True
                 if len(flags[i]) > 3 and flags[i][3]:
                     e.hidden = True
+                if len(flags[i]) > 4 and flags[i][4]:
+                    import copy
+                    e.material = copy.deepcopy(flags[i][4])
+                if len(flags[i]) > 5 and flags[i][5]:
+                    e.polygon = True
                 if curve is not None:
                     e.curve = curve
                 if layer is not None:
@@ -1090,6 +1183,20 @@ class Mesh:
 
         Used by the stitch pass, whose splits/merges/collapses interact too much
         for a clean per-op inverse — restoring the whole touched mesh is robust."""
+        # The copy makes a container or two per vertex, edge and face and
+        # frees none: every pass of the cycle collector it sets off walks
+        # the model's objects and finds nothing. On 10 000 faces those
+        # passes took the copy from ~30 ms to 50, with peaks over 100.
+        paused = gc.isenabled()
+        if paused:
+            gc.disable()
+        try:
+            return self._capture_state()
+        finally:
+            if paused:
+                gc.enable()
+
+    def _capture_state(self) -> dict:
         return {
             "vertices": list(self.vertices),
             "edges": list(self.edges),
@@ -1102,6 +1209,7 @@ class Mesh:
             "ehidden": {e: e.hidden for e in self.edges},
             "elayer": {e: e.layer for e in self.edges},
             "ecurve": {e: e.curve for e in self.edges},
+            "epoly": {e: e.polygon for e in self.edges},
             "floop": {f: list(f.loop) for f in self.faces},
             "fholes": {f: [list(h) for h in f.hole_loops] for f in self.faces},
             "fattrs": {f: dict(f.attrs) for f in self.faces},
@@ -1113,6 +1221,17 @@ class Mesh:
     def restore_state(self, snap: dict) -> None:
         """Restore a :meth:`capture_state` snapshot. Objects created since are
         dropped; captured ones are re-listed with their fields reset."""
+        # As in capture_state: thousands of fresh containers, no cycles.
+        paused = gc.isenabled()
+        if paused:
+            gc.disable()
+        try:
+            self._restore_state(snap)
+        finally:
+            if paused:
+                gc.enable()
+
+    def _restore_state(self, snap: dict) -> None:
         self._chunk_dirty = True
         # The faces' attrs come back too, and a repaint moves no vertex: a
         # bake that took this for a move kept the old material on screen.
@@ -1138,6 +1257,8 @@ class Mesh:
             e.layer = layer
         for e, cid in snap.get("ecurve", {}).items():
             e.curve = cid
+        for e, poly in snap.get("epoly", {}).items():
+            e.polygon = poly
         for f, loop in snap["floop"].items():
             f.loop = list(loop)
         for f, holes in snap["fholes"].items():
@@ -1270,6 +1391,11 @@ class Mesh:
         self.remove_edge(edge)
         e0 = self._link_edge(v0, mid)
         e1 = self._link_edge(mid, v1)
+        if edge.material:
+            import copy
+            for sub in (e0, e1):
+                if sub.material is None:
+                    sub.material = copy.deepcopy(edge.material)
         for face in incident:
             self._insert_at_every_use(face, v0, v1, mid)
             for sub in (e0, e1):
@@ -1332,11 +1458,33 @@ class Mesh:
         onto the kept vertex; zero-length edges vanish, duplicate edges merge
         their incidence, and faces degenerated below three distinct vertices
         are dropped. Returns whether anything merged. No undo bookkeeping —
-        callers run under a snapshot, like the rest of the stitch."""
+        callers run under a snapshot, like the rest of the stitch.
+
+        Nearly every call finds nothing to weld, after reading the key of
+        every vertex twice (~0.15 s of a push inside a 10 000-face group,
+        28-11). The mesh's mirror says which vertices share a cell and
+        which have a held cell beside theirs: the others are singletons
+        the walk below (:meth:`_weld_coincident_py`) passes over."""
         self._chunk_dirty = True
         self._mut_serial += 1
+        from core import mesh_mirror
+        scan = mesh_mirror.weld_scan(self)
+        if scan is None:
+            return self._weld_coincident_py()
+        shared, beside = scan
+        if not shared:
+            # No same-cell weld: the mesh is what the mirror read, and so
+            # are the candidates of the cross-cell pass.
+            return bool(beside) and self._weld_across_cells()
+        verts = self.vertices
+        return self._weld_coincident_py([verts[i] for i in shared])
+
+    def _weld_coincident_py(self, among=None) -> bool:
+        """The walk of :meth:`weld_coincident`. ``among``: the vertices
+        that share a cell with another, in list order — a vertex alone in
+        its cell forms a group of one, which the loop skips."""
         groups: dict = {}
-        for v in self.vertices:
+        for v in (self.vertices if among is None else among):
             groups.setdefault(_key(v.position), []).append(v)
         changed = False
         for vs in groups.values():
@@ -1351,37 +1499,69 @@ class Mesh:
         # float paths, 2e-6 apart across a 0.5e-4 edge). Probe neighbouring
         # cells and weld into the lexicographically smaller key — a
         # deterministic survivor.
+        return self._weld_across_cells() or changed
+
+    def _weld_across_cells(self) -> bool:
+        """The cross-cell pass of :meth:`weld_coincident`: always the first
+        vertex of ``self.vertices`` (registered in its own cell) with a
+        close one in a neighbouring cell, welded into the smaller key —
+        as the scan that started over after each weld did, without the
+        scan.
+
+        That scan probed 26 cells around every vertex, twice per push
+        (~70 ms each in a 9 674-face group of the Plaza, 19-11). The cells
+        that hold a vertex stay the cells that hold one (a weld only
+        repoints the duplicate's cell to the vertex kept), so a vertex with
+        no neighbour cell held at the start never welds; the ones that do
+        are found with NumPy. A weld changes what a vertex finds only for
+        the kept vertex and those registered around the duplicate's cell:
+        they are looked at again, the others keep their answer."""
+        import heapq
         step = 10.0 ** -_KEY_DECIMALS
         tol2 = step * step
-        merged = True
-        while merged:
-            merged = False
-            for v in list(self.vertices):
-                k = _key(v.position)
-                if self._registry.get(k) is not v:
+        reg = self._registry
+        verts = list(self.vertices)
+        if not verts:
+            return False
+        keys = [_key(v.position) for v in verts]
+        at = {id(v): i for i, v in enumerate(verts)}
+        offsets = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                   for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)]
+
+        def pair(i):
+            v, k = verts[i], keys[i]
+            if reg.get(k) is not v:
+                return None
+            for dx, dy, dz in offsets:
+                nk = (k[0] + dx, k[1] + dy, k[2] + dz)
+                w = reg.get(nk)
+                if (w is None or w is v
+                        or (w.position - v.position).lengthSquared() >= tol2):
                     continue
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for dz in (-1, 0, 1):
-                            nk = (k[0] + dx, k[1] + dy, k[2] + dz)
-                            if nk == k:
-                                continue
-                            w = self._registry.get(nk)
-                            if (w is None or w is v or
-                                    (w.position - v.position)
-                                    .lengthSquared() >= tol2):
-                                continue
-                            kp, dp = (v, w) if k < nk else (w, v)
-                            self._weld_into(kp, dp)
-                            changed = True
-                            merged = True
-                            break
-                        if merged:
-                            break
-                    if merged:
-                        break
-                if merged:
-                    break
+                return (v, w) if k < nk else (w, v)
+            return None
+
+        heap = _cells_beside_held(keys, reg, offsets)
+        changed = False
+        while heap:
+            i = heapq.heappop(heap)
+            got = pair(i)
+            if got is None:
+                continue
+            kp, dp = got
+            dk = _key(dp.position)
+            self._weld_into(kp, dp)
+            changed = True
+            again = {at.get(id(kp))}
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        u = reg.get((dk[0] + dx, dk[1] + dy, dk[2] + dz))
+                        if u is not None:
+                            again.add(at.get(id(u)))
+            for j in again:
+                if j is not None:
+                    heapq.heappush(heap, j)
         return changed
 
     def dedupe_faces(self) -> int:
@@ -1395,9 +1575,20 @@ class Mesh:
         removed."""
         self._chunk_dirty = True
         self._mut_serial += 1
+        # Two faces on one cycle have the same corners, so the same lowest
+        # and highest corner: a face alone with its pair can match no
+        # other, and its cycle is never built — every face's was, twice a
+        # push in a 9 674-face group of the Plaza (19-11). The mesh's
+        # mirror pairs them without walking a loop here; any pairing that
+        # keeps the faces with the same corners together, in list order,
+        # drops the same faces.
+        from core import mesh_mirror
+        paired = mesh_mirror.faces_same_ends(self)
+        if paired is None:
+            paired = self._faces_same_ends_py()
         seen: dict = {}
         removed = 0
-        for f in list(self.faces):
+        for f in paired:
             sig = frozenset(
                 frozenset((id(f.loop[i]), id(f.loop[(i + 1) % len(f.loop)])))
                 for i in range(len(f.loop))
@@ -1414,6 +1605,18 @@ class Mesh:
             seen[sig] = keep
             removed += 1
         return removed
+
+    def _faces_same_ends_py(self) -> list:
+        """The faces, in list order, whose outer loop has the same lowest
+        and highest corner (by ``id``) as another's — the walk
+        :meth:`dedupe_faces` does when the mirror does not answer."""
+        faces = list(self.faces)
+        ends = [(min(map(id, f.loop)), max(map(id, f.loop))) if f.loop
+                else None for f in faces]
+        shared: dict = {}
+        for k in ends:
+            shared[k] = k in shared
+        return [f for f, k in zip(faces, ends) if shared[k]]
 
     def _weld_into(self, keep: Vertex, dup: Vertex) -> None:
         affected = {f for e in dup.edges for f in e.faces}
@@ -1484,9 +1687,7 @@ class Mesh:
         # Sub-edges continue the split edge's curve/soft/layer identity.
         for sub, was_new in ((e0, e0_new), (e1, e1_new)):
             if was_new:
-                sub.soft = edge.soft
-                sub.layer = edge.layer
-                sub.curve = edge.curve
+                stamp_edge_flags(sub, edge_flags(edge))
         for face in incident:
             self._insert_into_face_loops(face, v0, v1, mid)
             if face not in e0.faces:
@@ -1504,6 +1705,8 @@ class Mesh:
         if len(v.edges) != 2:
             return False
         e1, e2 = list(v.edges)
+        if e1.material != e2.material:
+            return False
         d1 = v.position - e1.other(v).position
         d2 = e2.other(v).position - v.position
         if d1.length() < _STITCH_TOL or d2.length() < _STITCH_TOL:
@@ -1531,6 +1734,8 @@ class Mesh:
         self.remove_edge(e2)
         new_edge_existed = self.find_edge(n1, n2) is not None
         new_edge = self._link_edge(n1, n2)
+        if not new_edge_existed:
+            stamp_edge_flags(new_edge, edge_flags(e1))
         for face in faces:
             for loop in (face.loop, *face.hole_loops):
                 if v in loop:
@@ -1624,9 +1829,11 @@ class Mesh:
         return {"kind": "merge_pair", "face_a": face_a, "face_b": face_b,
                 "edges": [e for e in shared_edges if e is not None], "merged": merged}
 
-    def dissolve_coplanar_region(self, faces: Iterable["Face"]) -> Optional["Face"]:
+    def dissolve_coplanar_region(self, faces: Iterable["Face"],
+                                 keep: Iterable[Edge] = ()) -> Optional["Face"]:
         """Merge a set of mutually-coplanar, edge-connected faces into one face
-        spanning the boundary of their union, removing every interior edge.
+        spanning the boundary of their union, removing every interior edge
+        except those in ``keep`` (they stay as free edges on the merged face).
 
         Pairwise merging is order-dependent — fusing two of three faces can leave
         a valence-3 junction the third can't bridge — so the stitch merges the
@@ -1676,10 +1883,11 @@ class Mesh:
         _orient_union_loops(outer, holes, n0)
         interior = [self.find_edge(by_id[tuple(k)[0]], by_id[tuple(k)[-1]])
                     for k, c in counts.items() if c >= 2]
+        kept = {id(e) for e in keep}
         for f in faces:
             self.remove_face(f)
         for e in interior:
-            if e is not None and not e.faces:
+            if e is not None and not e.faces and id(e) not in kept:
                 self.remove_edge(e)
         merged = self.add_face([v.position for v in outer],
                                [[v.position for v in h] for h in holes] or None)
@@ -1844,6 +2052,17 @@ def face_count(mesh) -> int:
     if type(mesh) is DeferredMesh:
         return mesh.__dict__["_deferred_nfaces"]
     return len(mesh.faces)
+
+
+def edge_materials(mesh):
+    """Independent edge paints, including those of an unbuilt mesh."""
+    if type(mesh) is DeferredMesh:
+        from formats.igz import _edge_material_map
+        yield from _edge_material_map(mesh.__dict__["_deferred_source"]["meta"]).values()
+    else:
+        for edge in mesh.edges:
+            if edge.material:
+                yield edge.material
 
 
 def face_attrs(mesh):

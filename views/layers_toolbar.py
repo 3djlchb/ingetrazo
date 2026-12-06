@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QStyle,
 
 from core import layers as L
 from core.i18n import tr
+from views.icons import mark_pixmap, screen_dpr
 
 #: Where the eye, the padlock, the isolate mark and the swatch sit in a
 #: drop-down row, from its left edge (px) — the delegate paints there and the
@@ -62,13 +63,28 @@ def toolbar_icon(key: str) -> QIcon:
 def isolate_icon(on: bool) -> QIcon:
     """A row's isolate mark: a target, filled on the layer shown alone.
     Drawn once per state and theme: the Browser paints one per row, and a
-    document with ten thousand rows would otherwise draw ten thousand."""
+    document with ten thousand rows would otherwise draw ten thousand.
+
+    Kept, like the eye and the padlock (views.outliner._draw), at the common
+    pixel ratios and the window's own, so the key needs no ratio: asking
+    the window's ratio for every row walked every top-level window each
+    time, which put seconds on a big Browser refresh when many were open."""
     ink = _ink()
     key = (bool(on), ink.rgba())
     icon = _ISOLATE_ICONS.get(key)
     if icon is not None:
         return icon
-    pm = QPixmap(18, 18)
+    from views.outliner import _DRAW_RATIOS
+    icon = QIcon()
+    for ratio in sorted({*_DRAW_RATIOS, screen_dpr()}):
+        icon.addPixmap(_isolate_pixmap(on, ink, ratio))
+    _ISOLATE_ICONS[key] = icon
+    return icon
+
+
+def _isolate_pixmap(on: bool, ink: QColor, ratio: float) -> QPixmap:
+    pm = QPixmap(round(18 * ratio), round(18 * ratio))
+    pm.setDevicePixelRatio(ratio)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
@@ -87,9 +103,7 @@ def isolate_icon(on: bool) -> QIcon:
         p.drawEllipse(QRectF(2, 2, 14, 14))
         p.drawEllipse(QRectF(6.5, 6.5, 5, 5))
     p.end()
-    icon = QIcon(pm)
-    _ISOLATE_ICONS[key] = icon
-    return icon
+    return pm
 
 
 # ---- The drop-down -----------------------------------------------------------
@@ -298,9 +312,11 @@ def _row_icon(ly, scene) -> QIcon:
     side, as in the list."""
     from views.outliner import node_icon
     from views.layers_panel import layer_swatch
-    pm = QPixmap(_TEXT_X - 8, _GLYPH)
-    pm.fill(Qt.transparent)
+    # At the window's pixel ratio: a 1:1 pixmap was stretched -- blurred --
+    # on a scaled screen.
+    pm = mark_pixmap(_TEXT_X - 8, _GLYPH)
     p = QPainter(pm)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
     icons = [(node_icon("eye" if ly.visible else "eye_off"), _EYE_X - 4),
              (node_icon("lock" if ly.locked else "lock_open"), _LOCK_X - 4),
              (layer_swatch(ly), _SWATCH_X - 4)]

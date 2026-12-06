@@ -143,12 +143,13 @@ _IMAGE_MAGIC = (
     b"GIF87a", b"GIF89a",
     b"BM",                              # BMP
     b"II*\x00", b"MM\x00*",             # TIFF
+    b"#?RADIANCE", b"#?RGBE",           # Radiance HDR (360° backdrops)
 )
 
 
 def is_image_bytes(data: bytes) -> bool:
     """True when ``data`` starts like an image file (PNG, JPEG, GIF, BMP,
-    TIFF, WebP). TGA has no signature: it is accepted only through
+    TIFF, WebP, Radiance HDR). TGA has no signature: it is accepted only through
     :func:`is_image_file` by extension plus a Qt decode."""
     head = bytes(data[:16])
     if head.startswith(_IMAGE_MAGIC):
@@ -600,6 +601,7 @@ def uv_reference_points(points, normal=None):
 
 COLORIZE_SHIFT = 0
 COLORIZE_TINT = 1
+_COLORIZE_TILE_PIXELS = 256 * 1024
 
 
 def rgb_to_hls(rgb):
@@ -646,9 +648,12 @@ def colorize_image(data, target_rgb, ctype=COLORIZE_SHIFT):
 
     ``ctype`` 0 ("shift") moves every pixel's hue/lightness/saturation by
     the delta between the image average and the material colour; ``1``
-    ("tint") replaces hue/saturation outright, keeping the per-pixel
-    lightness variation. Alpha is preserved (the chain-link cutout must
-    survive). Returns PNG bytes, or ``data`` unchanged on any failure."""
+    ("tint") gives every pixel the colour's hue outright and moves only
+    lightness and saturation by that delta, so a coloured texture keeps
+    its light/dark and vivid/dull variation (a single saturation for every
+    pixel would wash it out). Alpha is preserved (the chain-link cutout
+    must survive). Returns PNG bytes, or ``data`` unchanged on any
+    failure."""
     try:
         import numpy as np
         from PySide6.QtCore import QBuffer
@@ -668,17 +673,24 @@ def colorize_image(data, target_rgb, ctype=COLORIZE_SHIFT):
         h0, l0, s0 = rgb_to_hls(avg.reshape(1, 3))
         ht, lt, st = rgb_to_hls(
             np.array([[c / 255.0 for c in target_rgb[:3]]]))
-        hue, lum, sat = rgb_to_hls(rgb)
-        if ctype == 1:
-            hue = np.full_like(hue, float(ht[0]))
-            sat = np.full_like(sat, float(st[0]))
-        else:
-            hue = (hue + (float(ht[0]) - float(h0[0]))) % 1.0
+        # Keep the original whole-image reduction (including summation order),
+        # but bound the elementwise HLS intermediates on large texture images.
+        del vis
+        result = np.empty((h * w, 4), dtype=np.uint8)
+        flat = rgb.reshape(-1, 3)
+        for start in range(0, h * w, _COLORIZE_TILE_PIXELS):
+            end = start + _COLORIZE_TILE_PIXELS
+            hue, lum, sat = rgb_to_hls(flat[start:end])
+            if ctype == 1:
+                hue = np.full_like(hue, float(ht[0]))
+            else:
+                hue = (hue + (float(ht[0]) - float(h0[0]))) % 1.0
             sat = np.clip(sat + (float(st[0]) - float(s0[0])), 0.0, 1.0)
-        lum = np.clip(lum + (float(lt[0]) - float(l0[0])), 0.0, 1.0)
-        out = np.clip(hls_to_rgb(hue, lum, sat) * 255.0 + 0.5,
-                      0, 255).astype(np.uint8)
-        result = np.dstack([out, alpha])
+            lum = np.clip(lum + (float(lt[0]) - float(l0[0])), 0.0, 1.0)
+            result[start:end, :3] = np.clip(
+                hls_to_rgb(hue, lum, sat) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        result[:, 3] = alpha.reshape(-1)
+        del rgb, flat
         tinted = QImage(result.tobytes(), w, h, w * 4,
                         QImage.Format.Format_RGBA8888)
         qbuf = QBuffer()

@@ -429,9 +429,57 @@ ICON_INKS = {DARK: "#d9dce1", LIGHT: "#55595f",
              **{k: e["ink"] for k, e in SHEET_EXTRAS.items()}}
 
 
-def icon_ink() -> QColor:
-    """The icons' ink for the theme in force."""
+# ---- the icons' line colour -------------------------------------------------
+# Preferences ▸ General ▸ Icon line colour: the ink of the icons' lines.
+# «Automatic» — the default — keeps the theme's grey above, so nobody sees
+# a change until they pick a colour; the others hold on every theme, as
+# the accent does.
+AUTO_ICON_INK = "auto"
+ICON_INK_CHOICES = (
+    (AUTO_ICON_INK, "Automatic (follows the theme)", None),
+    ("white", "White", (245, 245, 245)),
+    ("light_grey", "Light grey", (184, 188, 194)),
+    ("dark_grey", "Dark grey", (85, 89, 95)),
+    ("black", "Black", (24, 26, 30)),
+    ("orange", "IngeTrazo orange", (243, 115, 41)),
+    ("blue", "Blue", (53, 132, 228)),
+    ("green", "Green", (46, 160, 67)),
+    ("red", "Red", (224, 27, 36)),
+    ("purple", "Purple", (145, 65, 172)),
+    ("yellow", "Yellow", (229, 165, 10)),
+)
+_ICON_INK_KEY = "icon_ink"   # a General setting, like the accent
+
+
+def saved_icon_ink() -> str:
+    from core import general_settings
+    name = str(general_settings.value(_ICON_INK_KEY, AUTO_ICON_INK)
+               or AUTO_ICON_INK)
+    return (name if any(name == key for key, _l, _c in ICON_INK_CHOICES)
+            else AUTO_ICON_INK)
+
+
+def save_icon_ink(name: str) -> None:
+    from core import general_settings
+    general_settings.set_value(
+        _ICON_INK_KEY,
+        name if any(name == key for key, _l, _c in ICON_INK_CHOICES)
+        else AUTO_ICON_INK)
+
+
+def theme_icon_ink() -> QColor:
+    """The theme's own icon grey, whatever the user chose."""
     return QColor(ICON_INKS.get(_grip_key, ICON_INKS[DARK]))
+
+
+def icon_ink(name: str | None = None) -> QColor:
+    """The icons' ink in force (or ``name``'s): the colour chosen in
+    Preferences, or the theme's grey when it is «Automatic»."""
+    name = saved_icon_ink() if name is None else name
+    for key, _label, rgb in ICON_INK_CHOICES:
+        if key == name and rgb is not None:
+            return QColor(*rgb)
+    return theme_icon_ink()
 
 
 def grip_colour() -> QColor:
@@ -502,15 +550,34 @@ class ChromeStyle(QProxyStyle):
         painter.fillRect(line, grip_colour())
 
 
+def _luminance(colour: QColor) -> float:
+    """Relative luminance (0 black … 1 white), as the web's contrast
+    guidelines reckon it."""
+    def lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return (0.2126 * lin(colour.redF()) + 0.7152 * lin(colour.greenF())
+            + 0.0722 * lin(colour.blueF()))
+
+
+def text_on(background: QColor) -> QColor:
+    """The text colour that reads on ``background``: black on a light one
+    (the White and Light grey accents, a pale system accent), else white."""
+    if _luminance(background) >= 0.45:
+        return QColor(0, 0, 0)
+    return QColor(255, 255, 255)
+
+
 def tokens() -> dict[str, str]:
-    """Colours a stylesheet template may name, for the palette in force."""
+    """Colours a stylesheet template may name, for the palette in force:
+    ``accent_text`` is the text to write on an ``accent_rgb`` background."""
     app = QGuiApplication.instance()
     dark = (app is None
             or app.palette().color(QPalette.Window).lightness() < 128)
     accent = accent_color()
     return {"muted": "#8a94a0" if dark else "#5a6472",
             "accent_rgb": f"{accent.red()}, {accent.green()}, "
-                          f"{accent.blue()}"}
+                          f"{accent.blue()}",
+            "accent_text": text_on(accent).name()}
 
 
 # ---- stylesheet templates that follow the theme ----------------------------
@@ -622,8 +689,11 @@ _follower: _Follower | None = None
 
 def apply_accent(app) -> None:
     """Repaint what wears the accent after Preferences changed it."""
-    from views import icons
+    from views import icons, outliner
     icons.clear_cursor_cache()
+    # The Browser's and the Layers tab's row and button icons are kept per
+    # palette, and the accent is not in the palette: drawn again.
+    outliner.clear_icon_cache()
     if _applied in SHEET_THEMES:        # its hovers wear the accent
         _set_app_sheet(app, app_sheet(_applied))
     _restyle()

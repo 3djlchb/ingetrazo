@@ -38,6 +38,7 @@ _PLANE_RGBA = {"x": (216, 56, 68), "y": (40, 158, 90), "z": (52, 102, 198)}
 
 class FlipTool(Tool):
     name = "Flip"
+    option_copies = True
     description = "Mirror the selection across its red, green or blue plane."
     uses_snap = False
 
@@ -159,7 +160,8 @@ class FlipTool(Tool):
                 cmds.append(AddEdgeCommand(
                     m.map(QVector3D(e.a)), m.map(QVector3D(e.b)),
                     soft=getattr(e, "soft", False) or None,
-                    curve=id_map.get(curve)))
+                    curve=id_map.get(curve),
+                    polygon=getattr(e, "polygon", False) or None))
         else:
             if groups:
                 cmds.append(FlipGroupsCommand(groups, centre, n))

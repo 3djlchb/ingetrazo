@@ -51,7 +51,11 @@ def detect_format(path) -> str:
     * ``"unknown"`` — not recognisably a ``.skp`` file / unreadable.
     """
     try:
-        head = Path(path).read_bytes()[:64]
+        # The first 64 bytes only: read_bytes() pulled the whole file into
+        # memory to look at them — 442 MB for a big model, before the
+        # import had even started.
+        with open(path, "rb") as fh:
+            head = fh.read(64)
     except OSError:
         return "unknown"
     if head[:4] == b"PK\x03\x04":
@@ -114,7 +118,11 @@ def parse_skp(path, progress=None) -> dict:
     """Parse ``path`` with the first pure backend that produces geometry, and
     return its payload. Raises :class:`NeedsConverter` when no pure backend can
     read the file (unrecognised format, parser error, or an empty parse) — the
-    caller reports the file as unreadable. Touches no ``Scene``."""
+    caller reports the file as unreadable. Touches no ``Scene``.
+
+    The returned payload owns its geometry: ``apply_payload`` releases each
+    group after building it. Pass ``consume=False`` to ``apply_payload`` if
+    the caller needs to retain/reapply the parsed data."""
     path = Path(path)
     fmt = detect_format(path)
     error = None
@@ -136,11 +144,12 @@ def parse_skp(path, progress=None) -> dict:
         # reading that as "empty parse" reported it as unreadable.
         if payload and (payload.get("groups") or payload.get("protos")
                         or payload.get("empty")):
+            payload["_consume_geometry"] = True
             return payload
     raise NeedsConverter(path, fmt, str(error or "")) from error
 
 
-def apply_payload(scene, payload, progress=None) -> str:
+def apply_payload(scene, payload, progress=None, *, consume: bool | None = None) -> str:
     """Add a parsed payload's geometry to ``scene`` as reference groups (an
     isolated ``Mesh`` per group, like the big-DAE import). Runs the same
     clean-up the DAE reference import does — coplanar fusion (merges the raw
@@ -154,7 +163,14 @@ def apply_payload(scene, payload, progress=None) -> str:
     stage ran for minutes without returning to the event loop, and Windows
     marked the window "Not Responding" (#787). It is only called while no
     half-built group is in the scene — inside a mesh not yet added, or
-    between whole groups."""
+    between whole groups.
+
+    ``consume=None`` uses the ownership marker set by ``parse_skp``; ordinary
+    caller-built payloads remain reusable. ``consume=True`` drops each part's
+    geometry after building it, then its placement records after placement.
+    A consumed payload must be parsed again to retry after a failed import.
+    SnapshotImport redo restores the built groups, without reading the payload.
+    ``consume=False`` retains the input geometry explicitly."""
     import gc
     from PySide6.QtGui import QVector3D
     from core.group import Group
@@ -169,13 +185,88 @@ def apply_payload(scene, payload, progress=None) -> str:
     _gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
-        return _apply_payload_inner(scene, payload, progress)
+        if consume is None:
+            consume = payload.get("_consume_geometry", False)
+        return _apply_payload_inner(scene, payload, progress, consume=consume)
     finally:
         if _gc_was_enabled:
             gc.enable()
 
 
-def _apply_payload_inner(scene, payload, progress=None) -> str:
+def _soften_bulk_edges(mesh, vertices, edge_map, segments, tick):
+    """Use the weld's vertices and face pass's edge index for display flags.
+
+    Exact stored positions need no second weld lookup. Other endpoints
+    (including points welded across cell boundaries) use the final registry:
+    a point's vertex during construction is not necessarily what vertex_at
+    returns after a later point has claimed its cell. Cache those lookups too.
+    """
+    from PySide6.QtGui import QVector3D
+
+    point_ids = {v.position.toTuple(): i for i, v in enumerate(vertices)}
+    vertex_ids = None
+    missing = object()
+
+    def resolve(point):
+        nonlocal vertex_ids
+        vertex = mesh.vertex_at(QVector3D(*point))
+        if vertex_ids is None:
+            vertex_ids = {v: i for i, v in enumerate(vertices)}
+        index = vertex_ids.get(vertex)
+        point_ids[point] = index
+        return index
+
+    count = len(vertices)
+    for k, (a, b) in enumerate(segments):
+        if not k & 4095:
+            tick()
+        a, b = tuple(a), tuple(b)
+        ia = point_ids.get(a, missing)
+        ib = point_ids.get(b, missing)
+        if ia is missing:
+            ia = resolve(a)
+        if ib is missing:
+            ib = resolve(b)
+        if ia is None or ib is None or ia == ib:
+            continue
+        key = ia * count + ib if ia <= ib else ib * count + ia
+        edge = edge_map.get(key)
+        if edge is not None:
+            edge.soft = True
+
+
+def _scene_hidden_objects(entity_ids, by_skp_id, saves=None):
+    """A .skp scene's hidden entities → ``SavedView.hidden_objects``.
+
+    The uids of the groups those entities became. ``saves`` is whether
+    the scene saves its hidden objects at all (OpenSKP's
+    ``Page.use_hidden_objects``, openskp#660):
+
+    * True: the uids, even none — picking the scene shows every other
+      object again, as the scene means;
+    * False: ``None``, the view leaves objects alone;
+    * None (an older OpenSKP, or a file that does not say): the uids, or
+      ``None`` when there are none. An empty list then cannot tell "saves
+      them, hides none" from "does not save them", and leaving objects
+      alone is the safe reading.
+
+    The ids that name no group are hidden edges and faces (hidden
+    geometry), which an import does not hide yet."""
+    if saves is False:
+        return None
+    uids: list = []
+    seen: set = set()
+    for eid in entity_ids or ():
+        for g in by_skp_id.get(eid, ()):
+            if g.uid not in seen:
+                seen.add(g.uid)
+                uids.append(g.uid)
+    if saves:
+        return uids
+    return uids or None
+
+
+def _apply_payload_inner(scene, payload, progress=None, *, consume=False) -> str:
     import time
     from PySide6.QtGui import QVector3D
     from core.group import Group
@@ -185,6 +276,26 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
 
     groups = payload.get("groups", []) or []
     protos = payload.get("protos", []) or []
+    remaining = {}
+    if consume:
+        for parts in (groups, protos):
+            for part in parts:
+                key = id(part)
+                remaining[key] = remaining.get(key, 0) + 1
+
+    def _release(part):
+        if not consume:
+            return
+        key = id(part)
+        remaining[key] -= 1
+        if remaining[key]:
+            return
+        del remaining[key]
+        # Replace references; never clear lists another part may share.
+        part["faces"] = []
+        part.pop("soft_edges", None)
+        part.pop("loose_edges", None)
+
     n_parts = max(1, len(groups) + 2 * len(protos))
     done = [0, 0.0]               # parts built, time of the last report
 
@@ -208,11 +319,18 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
         return p if hasattr(p, "x") else QVector3D(p[0], p[1], p[2])
 
     def _add_lines(mesh, loose_edges):
-        """The file's loose edges (lines on no face), welded to the faces'
-        corners where they meet them."""
-        for a, b in loose_edges or ():
+        """Add loose edges, preserving their optional layer name."""
+        for segment in loose_edges or ():
+            if len(segment) == 3:
+                a, b, layer = segment
+            else:
+                a, b = segment
+                layer = None
+
             try:
-                mesh.add_edge(_q(a), _q(b))
+                edge = mesh.add_edge(_q(a), _q(b))
+                if layer:
+                    edge.layer = layer
             except ValueError:      # endpoints weld to one vertex
                 continue
 
@@ -231,9 +349,10 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
             # edges visible (glass mullions, beam/column lines), so fusing them
             # dissolved real user lines. Built in one vectorized bulk pass —
             # the per-face add_face welding dominated big imports.
-            import numpy as np
             from core.topology import _maximal_holes
-            flat: list = []
+            from formats.skp_coordinates import flatten_rings
+            flat_rings: list = []
+            corner_count = 0
             ring_sizes: list = []
             ring_counts: list = []
             attrs_list: list = []
@@ -249,21 +368,23 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
                 ring_counts.append(len(rings))
                 for r in rings:
                     ring_sizes.append(len(r))
-                    if r and hasattr(r[0], "x"):   # QVector3D payload corners
-                        flat.extend(p.toTuple() for p in r)
-                    else:
-                        flat.extend(r)
+                    flat_rings.append(r)
+                    corner_count += len(r)
                 attrs_list.append(attrs)
+            bulk = None
             if ring_counts:
-                if len(flat) >= 1024:          # corners; bulk wins above ~700
-                    mesh.add_faces_bulk(
-                        np.array(flat, dtype=np.float64).reshape(-1, 3),
-                        ring_sizes, ring_counts, attrs_list)
+                if corner_count >= 1024:          # corners; bulk wins above ~700
+                    vertices, inverse = mesh.bulk_weld(
+                        flatten_rings(flat_rings, corner_count))
+                    edge_map = {}
+                    mesh.add_faces_welded(vertices, inverse, ring_sizes,
+                                          ring_counts, attrs_list, edge_map=edge_map)
+                    bulk = vertices, edge_map
                 else:
                     # Small group: the bulk pass's fixed NumPy cost loses to
                     # the plain per-face walk (a file with a thousand small
                     # groups pays that fixed cost a thousand times).
-                    corners = [QVector3D(p[0], p[1], p[2]) for p in flat]
+                    corners = [_q(p) for ring in flat_rings for p in ring]
                     ci = 0
                     ri = 0
                     for fi, nr in enumerate(ring_counts):
@@ -279,7 +400,9 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
                             continue
                         if attrs_list[fi]:
                             face.attrs.update(attrs_list[fi])
-            if soft_edges:
+            if soft_edges and bulk is not None:
+                _soften_bulk_edges(mesh, *bulk, soft_edges, _tick)
+            elif soft_edges:
                 # Soften through the WELD itself: resolve each flagged
                 # segment's endpoints to their shared vertices and mark that
                 # edge — the weld tolerance is the matching tolerance, so
@@ -345,35 +468,32 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
                         if attrs.get("mat") in remap:
                             attrs["mat"] = remap[attrs["mat"]]
 
+    # Register folders before their layers, including empty folders. Existing
+    # folders keep the hierarchy the user chose before this import.
+    if payload.get("layer_folders"):
+        from core.layers import folders_of, move_folder
+        known_folders = set(folders_of(scene))
+        added_folders = set()
+        for raw in payload["layer_folders"]:
+            name = raw.get("name")
+            if isinstance(name, str) and name and name not in known_folders:
+                scene.layer_folders.append(name)
+                known_folders.add(name)
+                added_folders.add(name)
+        for raw in payload["layer_folders"]:
+            if raw.get("name") in added_folders and raw.get("parent"):
+                move_folder(scene, raw["name"], raw["parent"])
+
     # The file's layers (.skp tags) join the scene's layer list, keeping
-    # their visibility — layers already present are left untouched (a re-import
-    # must not flip what the user toggled).
+    # their visibility and colour — layers already present are left untouched
+    # (a re-import must not replace the user's display settings).
     if payload.get("layers"):
         from core.layers import Layer
         known = {ly.name for ly in scene.layers}
         for raw in payload["layers"]:
             if raw.get("name") and raw["name"] not in known:
-                scene.layers.append(Layer(raw["name"],
-                                          visible=raw.get("visible", True)))
+                scene.layers.append(Layer.from_dict(raw))
                 known.add(raw["name"])
-
-    # The file's saved scenes become saved views (camera + hidden layers);
-    # a view whose name already exists is left alone (re-import).
-    if payload.get("scenes"):
-        from core.saved_views import from_lookat
-        existing = {v.name for v in scene.saved_views}
-        for raw in payload["scenes"]:
-            if raw.get("name") in existing:
-                continue
-            scene.saved_views.append(from_lookat(
-                raw["name"], raw["eye"], raw["target"],
-                raw.get("up") or (0.0, 0.0, 1.0),
-                fov_deg=raw.get("fov", 45.0),
-                perspective=not raw.get("parallel", False),
-                ortho_height=raw.get("ortho_height") or None,
-                hidden_layers=raw.get("hidden_layers")))
-            scene.saved_views[-1].bind_layers(scene)   # by uid, when it can
-            existing.add(raw["name"])
 
     # Linear dimensions (.skp dimension entities): world endpoints + an
     # offset. IngeTrazo's Dimension carries the offset as a VECTOR from
@@ -420,12 +540,26 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
             scene.text_labels.append(TextLabel(
                 anchor, label - anchor, raw["text"]))
 
+    # The file's entity ids → the groups they became, for the scenes that
+    # hide them. One id can be several groups: a placement inside a
+    # component is one in every copy of the component.
+    by_skp_id: dict = {}
+
+    def _mark(g, ids, hidden):
+        """A .skp placement's entity ids and Hide onto its group."""
+        if hidden:
+            g.hidden = True
+        for eid in ids or ():
+            by_skp_id.setdefault(eid, []).append(g)
+
     for gp in groups:
         _tick(1)
         mesh = _build_mesh(gp["faces"], gp.get("soft_edges"),
                            gp.get("loose_edges"))
+        _release(gp)
         if mesh.faces or mesh.edges:        # a group of lines is one too
             g = Group(mesh, name=gp.get("name"))
+            _mark(g, gp.get("skp_ids"), gp.get("hidden"))
             if gp.get("layer"):
                 g.layer = gp["layer"]
             axes = gp.get("axes")
@@ -454,8 +588,10 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
         _tick(1)
         proto_meshes.append(_build_mesh(pr["faces"], pr.get("soft_edges"),
                                         pr.get("loose_edges")))
+        _release(pr)
 
-    def _place(idx, xf, layer=None, depth=0, name=None):
+    def _place(idx, xf, layer=None, depth=0, name=None, ids=(),
+               hidden=False):
         pr = protos[idx]
         # The placement's own name (what the user called the group or
         # copy), else the definition's.
@@ -463,13 +599,24 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
         g.xform = xf
         # A .skp GROUP stays a group: only a component definition is one.
         g.component = bool(pr.get("component", True))
+        if g.component and pr.get("name"):
+            # The definition's name stays apart from the copy's (#199):
+            # ten «Puerta» copies named «Puerta izquierda», «Puerta
+            # derecha»… keep both.
+            g.definition = pr["name"]
         if layer:
             g.layer = layer
+        _mark(g, ids, hidden)
         if depth < 32:      # a malformed file must not spin
             g.adopt(_place(kid["proto"], kid["xform"], kid.get("layer"),
-                           depth + 1, kid.get("name"))
+                           depth + 1, kid.get("name"),
+                           kid.get("skp_ids") or (),
+                           bool(kid.get("hidden")))
                     for kid in pr.get("children", []) or [])
         return g
+
+    def _nth(values, i, default=None):
+        return values[i] if i < len(values) else default
 
     for idx, pr in enumerate(protos):
         if not proto_meshes[idx].faces and not proto_meshes[idx].edges \
@@ -478,10 +625,40 @@ def _apply_payload_inner(scene, payload, progress=None) -> str:
         _tick(1)
         layers = pr.get("instance_layers") or []
         names = pr.get("instance_names") or []
+        skp_ids = pr.get("instance_skp_ids") or []
+        hides = pr.get("instance_hidden") or []
         for i, xf in enumerate(pr.get("instances", []) or []):
-            g = _place(idx, xf, layers[i] if i < len(layers) else None,
-                       name=names[i] if i < len(names) else None)
+            g = _place(idx, xf, _nth(layers, i), name=_nth(names, i),
+                       ids=_nth(skp_ids, i) or (),
+                       hidden=bool(_nth(hides, i)))
             scene.groups.append(g)
+
+    # The file's saved scenes become saved views (camera + hidden layers +
+    # hidden objects); a view whose name already exists is left alone
+    # (re-import). After the groups, which the hidden objects name.
+    if payload.get("scenes"):
+        from core.saved_views import from_lookat
+        existing = {v.name for v in scene.saved_views}
+        for raw in payload["scenes"]:
+            if raw.get("name") in existing:
+                continue
+            view = from_lookat(
+                raw["name"], raw["eye"], raw["target"],
+                raw.get("up") or (0.0, 0.0, 1.0),
+                fov_deg=raw.get("fov", 45.0),
+                perspective=not raw.get("parallel", False),
+                ortho_height=raw.get("ortho_height") or None,
+                hidden_layers=raw.get("hidden_layers"))
+            view.hidden_objects = _scene_hidden_objects(
+                raw.get("hidden_entities"), by_skp_id,
+                raw.get("saves_hidden_objects"))
+            scene.saved_views.append(view)
+            view.bind_layers(scene)      # 3djlchb: by layer uid, when it can
+            existing.add(raw["name"])
+    if consume:
+        # Names/children/instances stay available until every placement exists.
+        payload["groups"] = []
+        payload["protos"] = []
     back = payload.get("back_color")
     if back and getattr(scene, "back_face_color", None) is None:
         # Adopt the file's style back-face colour so unpainted faces seen
