@@ -23,7 +23,9 @@ STYLE_CATEGORIES = {
                    "fog_use_background", "panorama", "panorama_rotation",
                    "panorama_exposure"),
     "watermarks": ("watermarks", "watermarks_visible"),
-    "modeling": ("section_fill", "section_fill_color", "color_by_layer", "modeling_colors",
+    "modeling": ("section_fill", "section_fill_color",
+                 "section_fill_texture", "section_fill_texture_size",  # 3djlchb
+                 "color_by_layer", "modeling_colors",
                  "modeling_visibility", "show_guides", "section_cut_width"),
 }
 

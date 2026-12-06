@@ -160,7 +160,8 @@ class _SnapEdge:
     marks the degenerate one that carries a circle's centre."""
 
     __slots__ = ("a", "b", "center", "component_origin", "arc_midpoint",
-                 "guide", "in_group", "context", "group", "figure")
+                 "guide", "in_group", "context", "group", "figure",
+                 "clip_a", "clip_b", "full")    # 3djlchb: edges cut at the eye
 
     def __init__(self, a, b, center: bool = False, component_origin: bool = False,
                  arc_midpoint: bool = False, guide: bool = False,

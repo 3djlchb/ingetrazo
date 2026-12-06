@@ -19,6 +19,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QVector3D
 
 from core.i18n import tr
+from core.inference import InferenceEngine
 from views.viewport._support import GL_TRIANGLES, _SnapEdge, _cache_ver
 
 _SNAP_DEBUG = bool(os.environ.get("INGETRAZO_SNAP_DEBUG"))
@@ -110,6 +111,15 @@ def _mesh_id_sets(mesh):
 
 class Edition3djlchbMixin:
     """Viewport methods only the 3djlchb edition has."""
+
+    #: The drawing cache's file suffix: this edition's chunks carry keys the
+    #: official build's do not (the object bake's vcol_ix), so they are kept
+    #: apart from the files an older layout left (views/viewport/chunks.py).
+    _CHUNK_CACHE_EXT = ".chunk3"
+    #: Clip-space w below which a segment's end counts as behind the eye.
+    _SEG_CLIP_W = 1e-3
+    #: The snaps a stand-in point may keep (see ``_snap_at``).
+    _POINT_SNAPS = InferenceEngine._NAMED_SNAPS | {"on_line"}
 
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
