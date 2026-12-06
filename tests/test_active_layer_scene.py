@@ -57,14 +57,16 @@ def test_active_layer_follows_a_rename_and_falls_back_to_the_default():
     assert active_layer(scene) == DEFAULT_LAYER
 
 
-def test_loose_drawing_stays_on_the_default_layer_with_a_layer_active():
-    """Upstream's rule (Layers 2.0): loose lines and faces stay on Layer 0
-    whatever layer is active — the GROUP made of them takes the layer."""
+def test_loose_drawing_goes_on_the_active_layer():
+    """Upstream's rule since 0.6.3 (#1366): what is drawn — loose lines and
+    faces too — goes on the active layer. (This fork kept loose drawing on
+    Layer 0; where both rules meet, upstream's stands.)"""
     scene, history = _scene_with("Muros", active="Muros")
     history.execute(build_add_edges(scene, _rect(0, 0, 2, 2)))
     assert scene.mesh.faces and scene.mesh.edges
-    assert all(layer_of(e) == DEFAULT_LAYER for e in scene.mesh.edges)
-    assert all(layer_of(f) == DEFAULT_LAYER for f in scene.mesh.faces)
+    assert all(layer_of(e) == "Muros" for e in scene.mesh.edges)
+    assert all(layer_of(f) == "Muros" for f in scene.mesh.faces)
+
 
 def test_with_the_default_active_nothing_is_labelled():
     scene, history = _scene_with("Muros")
@@ -74,8 +76,9 @@ def test_with_the_default_active_nothing_is_labelled():
 
 
 def test_the_pieces_of_a_split_layered_edge_keep_its_layer():
-    """Before, the pieces of a split edge lost its layer altogether; and
-    the line that splits it is loose drawing, on the default layer."""
+    """The pieces of a split edge keep its layer (a split is not new
+    drawing); the line that splits it is new drawing, on the active
+    layer (#1366)."""
     from core.layers import assign_layer
     scene, history = _scene_with("Muros", "Pisos", active="Muros")
     history.execute(build_add_edge(scene, V(0, 0), V(4, 0)))
@@ -86,7 +89,8 @@ def test_the_pieces_of_a_split_layered_edge_keep_its_layer():
     assert len(along) == 2
     assert all(layer_of(e) == "Pisos" for e in along)
     across = [e for e in scene.mesh.edges if e not in along]
-    assert across and all(layer_of(e) == DEFAULT_LAYER for e in across)
+    assert across and all(layer_of(e) == "Muros" for e in across)
+
 
 def test_a_new_group_goes_on_the_active_layer_its_faces_keep_theirs():
     scene, history = _scene_with("Muros", "Muebles")
@@ -117,8 +121,9 @@ def test_new_annotations_go_on_the_active_layer():
 
 
 def test_a_move_copy_keeps_its_sources_layer():
-    """Ctrl+Move copies are not new drawing: a Layer 0 edge copied while
-    Muros is active stays on Layer 0, a Pisos edge stays on Pisos."""
+    """Ctrl+Move copies keep the layer their source carries: a Pisos edge
+    stays on Pisos. A Layer 0 edge's copy carries none of its own, and
+    upstream's History puts it on the active layer, Muros (#1366)."""
     from tools.move import MoveTool
     from core.layers import assign_layer
     scene, history = _scene_with("Muros", "Pisos")
@@ -132,7 +137,7 @@ def test_a_move_copy_keeps_its_sources_layer():
     history.execute(tool._make_copy_builder(scene)([V(0, 5)]))
     copies = [e for e in scene.mesh.edges if e not in src]
     by_y = {round(e.a.y()): layer_of(e) for e in copies}
-    assert by_y == {5: "Pisos", 7: DEFAULT_LAYER}
+    assert by_y == {5: "Pisos", 7: "Muros"}
 
 
 def test_the_document_keeps_the_active_layer_and_scene(tmp_path):
@@ -368,14 +373,18 @@ def test_a_push_puts_walls_cap_and_edges_on_the_faces_layer():
     assert all(layer_of(f) == "Muros" for f in scene.mesh.faces)
 
 
-def test_a_push_of_a_default_layer_face_stays_on_the_default():
+def test_a_push_of_a_default_layer_face_goes_on_the_active_layer():
+    """What a push makes — the cap and the walls — goes on the active layer
+    (#1675); the face it started from and its edges keep theirs."""
     scene, history = _scene_with("Muros")
     vp = _Vp(scene, history)
     history.execute(build_add_edges(scene, _rect(0, 0, 2, 2)))
     scene.active_layer = "Muros"
     _push(vp, scene.mesh.faces[0], 1.0)
-    assert all(layer_of(f) == DEFAULT_LAYER for f in scene.mesh.faces)
-    assert all(layer_of(e) == DEFAULT_LAYER for e in scene.mesh.edges)
+    faces = [layer_of(f) for f in scene.mesh.faces]
+    assert faces.count("Muros") == 5 and faces.count(DEFAULT_LAYER) == 1
+    edges = [layer_of(e) for e in scene.mesh.edges]
+    assert edges.count("Muros") == 8 and edges.count(DEFAULT_LAYER) == 4
 
 
 def test_pushing_a_box_face_extends_it_on_that_faces_layer():

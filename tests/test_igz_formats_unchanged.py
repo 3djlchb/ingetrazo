@@ -100,6 +100,14 @@ def _scene(texture: Path | None = None) -> Scene:
     scene.groups.append(classic)
     return scene
 
+# 3djlchb: the edition writes each layer's uid (taken from its name when the
+# file kept none, so a re-save is still the same document every time);
+# the examples that carry layers re-save with it.
+EXAMPLE_FINGERPRINTS.update({
+    "arco-yanque.igz": "dcfdcc66f8622893cd9e92cb821d51717f860244cb0d179059791320e9498833",
+    "capas-prueba.igz": "f3850f4d8d4f7d8966ed0336b28c9401d9d4de39bffc4b10a589991f2932d4f4",
+})
+
 
 def fingerprint(path: Path) -> str:
     raw = path.read_bytes()

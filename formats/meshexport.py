@@ -120,94 +120,6 @@ def _facing_quad(mesh, toward):
     return out
 
 
-class _Mirrored:
-    """A face of a MIRRORED placement (a negative-determinant transform),
-    which turns every face inside out: its loop winds the wrong way round
-    and its normal points into the solid. :func:`_add_face` writes it the
-    right way out. Everything else is the real face's."""
-
-    __slots__ = ("_face",)
-    mirrored = True
-
-    def __init__(self, face):
-        self._face = face
-
-    def __getattr__(self, name):
-        return getattr(self._face, name)
-
-
-class _PlacedFace:
-    """A prototype face where its placement puts it, WITHOUT copying the
-    mesh: corners mapped through the matrix on the fly, the texture's world
-    map re-fitted (:func:`core.group.transformed_attrs`). ``transformed_mesh``
-    rebuilt and re-welded a whole mesh per component instance just so the
-    export could read positions — a third of a big model's export
-    (performance phase 2). Reads like a face for :func:`_add_face`:
-    ``vertices``, ``holes``, ``normal()``, ``triangulate()``, ``attrs``,
-    ``mirrored``; its smooth normals are the prototype's, carried through
-    the matrix (:meth:`smooth`)."""
-
-    __slots__ = ("vertices", "holes", "attrs", "mirrored", "_proto", "_m")
-
-    def __init__(self, face, m, mirrored):
-        from core.group import transformed_attrs
-        self.vertices = [m.map(p) for p in face.vertices]
-        self.holes = [[m.map(p) for p in h] for h in face.holes]
-        self.attrs = transformed_attrs(face.attrs, m) if face.attrs else {}
-        self.mirrored = mirrored
-        self._proto = face
-        self._m = m
-
-    def normal(self):
-        """Newell in double precision, as :meth:`core.mesh.Face.normal`."""
-        from PySide6.QtGui import QVector3D
-        loop = self.vertices
-        count = len(loop)
-        if count < 3:
-            return QVector3D(0.0, 0.0, 1.0)
-        nx = ny = nz = 0.0
-        for i in range(count):
-            a, b = loop[i], loop[(i + 1) % count]
-            x0, y0, z0 = a.x(), a.y(), a.z()
-            x1, y1, z1 = b.x(), b.y(), b.z()
-            nx += (y0 - y1) * (z0 + z1)
-            ny += (z0 - z1) * (x0 + x1)
-            nz += (x0 - x1) * (y0 + y1)
-        n = QVector3D(nx, ny, nz)
-        length = n.length()
-        if length < 1e-9:
-            return QVector3D(0.0, 0.0, 1.0)
-        return n / length
-
-    def triangulate(self, normal=None):
-        if len(self.vertices) < 3:
-            return []
-        from core.triangulate import triangulate
-        return triangulate(self.vertices, self.holes,
-                           normal if normal is not None else self.normal())
-
-    def smooth(self, smoother) -> dict:
-        """:meth:`SmoothNormals.corners` of the prototype face, placed: each
-        corner where the matrix puts it, each normal through the inverse
-        transpose (right under a non-uniform scale, and still outward on a
-        mirror image)."""
-        from PySide6.QtGui import QVector3D
-        proto = smoother.corners(self._proto)
-        if not proto:
-            return proto
-        inv, ok = self._m.inverted()
-        if not ok:
-            return {}
-        nm = inv.transposed()
-        m = self._m
-        return {m.map(QVector3D(*k)).toTuple(): nm.mapVector(n).normalized()
-                for k, n in proto.items()}
-
-
-def _is_mirrored(matrix) -> bool:
-    return matrix is not None and matrix.determinant() < 0.0
-
-
 def _shown(face, paint) -> dict:
     """The attrs ``face`` is drawn with under a container's ``paint``."""
     from core.materials import effective_attrs
@@ -230,10 +142,8 @@ def _placements_facing(group, toward, figures: bool = True):
             mesh = _turned_toward(mesh, toward)
         elif kind:
             mesh = _facing_quad(mesh, toward)
-        # (a figure rebuilt to face the camera is not a mirror image)
-        mirrored = _is_mirrored(m) and not kind
         for f in mesh.faces:
-            yield (_Mirrored(f) if mirrored else f), _shown(f, paint)
+            yield f, _shown(f, paint)
 
 
 def _group_faces(group):
@@ -241,29 +151,22 @@ def _group_faces(group):
     paint it shows: the face's own, else its piece's, else the nearest
     painted container's above it.
 
-    When no nested piece carries paint of its own and no copy is a mirror
-    image, the whole group is ONE paint and comes through
-    :func:`core.group.world_mesh` in a single vectorized pass. Otherwise it
-    is walked piece by piece — the merged mesh no longer knows which piece
-    a face came from, nor which copy was mirrored — each component copy
-    read in place through its matrix (:class:`_PlacedFace`)."""
-    from core.group import iter_painted_placements, world_mesh
+    When no nested piece carries paint of its own, the whole group is ONE
+    paint and comes through :func:`core.group.world_mesh` in a single
+    vectorized pass; only a group with painted pieces is walked piece by
+    piece (each through its own transform), since the merged mesh no longer
+    knows which piece a face came from."""
+    from core.group import iter_painted_placements, transformed_mesh, world_mesh
     pieces = list(iter_painted_placements(group))
-    if (not any(getattr(p, "material", None) for p, _m, _paint in pieces[1:])
-            and not any(_is_mirrored(m) for _p, m, _paint in pieces)):
+    if not any(getattr(p, "material", None) for p, _m, _paint in pieces[1:]):
         paint = getattr(group, "material", None)
         for f in world_mesh(group).faces:
             yield f, _shown(f, paint)
         return
     for p, m, paint in pieces:
-        if m is None:                       # classic group: already world
-            for f in p.mesh.faces:
-                yield f, _shown(f, paint)
-            continue
-        mirrored = _is_mirrored(m)
-        for f in p.mesh.faces:
-            placed = _PlacedFace(f, m, mirrored)
-            yield placed, _shown(placed, paint)
+        mesh = p.mesh if m is None else transformed_mesh(p.mesh, m)
+        for f in mesh.faces:
+            yield f, _shown(f, paint)
 
 
 def _feet(mesh):
@@ -558,11 +461,6 @@ class SmoothNormals:
     def corners(self, face) -> dict:
         """The smooth normal at each corner of ``face`` on a curved surface,
         as ``{(x, y, z): QVector3D}``; the rest keep the face's flat one."""
-        if isinstance(face, _PlacedFace):
-            return face.smooth(self)
-        if isinstance(face, _Mirrored):
-            # Summed from faces that point into the solid: turn them out.
-            return {k: -n for k, n in self.corners(face._face).items()}
         out: dict = {}
         fan = self._fan
         for lp in (face.loop, *face.hole_loops):

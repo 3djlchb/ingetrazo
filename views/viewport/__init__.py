@@ -633,6 +633,10 @@ _OUTLINE_FRAME_METHODS = (Viewport._placement_frame, Viewport._proto_base_chunk,
 
 #: Every part of the package; __init__ last, as it holds the least.
 _PARTS = (_support, interaction, value_input, snapping, picking, occlusion, projection, group_edit, clipboard, overlay, sections, render, instancing, billboards, chunks, image_planes, geo, shadows, gl_setup)
+# 3djlchb: the edition's own part too, so its names read and patch off
+# views.viewport like the others (views/viewport/edition_3djlchb.py).
+from views.viewport import edition_3djlchb  # noqa: E402
+_PARTS = _PARTS + (edition_3djlchb,)
 
 
 class _ViewportPackage(_vp_types.ModuleType):

@@ -570,7 +570,7 @@ class PreferencesDialog(QDialog):
         pages.addWidget(overlay_page)
         categories.currentRowChanged.connect(pages.setCurrentIndex)
         categories.setCurrentRow(0)
-        tabs.addTab(interface, tr("Interface"))
+        tabs.addTab(_ScrollingPage(interface), tr("Interface"))  # 3djlchb page, scrolls as upstream's
 
         # ---- 3D mouse (issue #108) -------------------------------------------
         from views.ndof_input import load_settings, shared_input

@@ -756,7 +756,18 @@ class Layer:
                    hatch_cross=raw.get("hatch_cross") is True,
                    joints=raw.get("joints"),
                    mortar=raw.get("mortar") is True,
-                   uid=raw.get("uid") or None)       # old files: made fresh
+                   uid=raw.get("uid") or legacy_layer_uid(
+                       raw.get("name", DEFAULT_LAYER)))
+
+
+def legacy_layer_uid(name: str) -> str:
+    """The uid of a layer read from a file that kept none (an older file, or
+    the official build's): taken from its name, so opening and saving the
+    same file again gives the same document (3djlchb). Names are unique in
+    a document, so these are too; layers made later get a random one."""
+    if name == DEFAULT_LAYER:
+        return DEFAULT_LAYER_UID
+    return uuid.uuid5(uuid.NAMESPACE_URL, "ingetrazo-layer:" + name).hex
 
 
 def ensure_unique_uids(layers) -> None:

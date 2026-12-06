@@ -99,7 +99,9 @@ def test_with_room_to_spare_it_opens_at_its_natural_size():
 def test_the_pages_are_all_there_and_units_still_opens_on_its_page():
     dlg = PreferencesDialog(_Win())
     names = [dlg._tabs.tabText(i) for i in range(dlg._tabs.count())]
-    assert len(names) == 6
+    # 3djlchb: upstream's six pages and this edition's Interface page
+    # (Preferences ▸ Interface ▸ Overlays).
+    assert len(names) == 7 and "Interface" in names
     for i in range(dlg._tabs.count()):
         page = dlg._tabs.widget(i)
         if page is dlg._shortcuts:          # its list scrolls on its own

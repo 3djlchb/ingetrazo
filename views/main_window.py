@@ -11494,6 +11494,9 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
             QMessageBox.critical(self, tr("Save failed"), str(exc))
             return
+        if stats is None:             # 3djlchb: the nesting warning was declined
+            self.statusBar().clearMessage()
+            return
         # Textures travel inside the document — say so, and say it loudly when
         # an image could not be read (that face's texture will NOT travel).
         embedded = int(stats.get("embedded", 0))

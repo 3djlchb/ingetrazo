@@ -13,7 +13,8 @@ from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
-RELEASES = "https://github.com/ingelibre/ingetrazo/releases"
+from core import edition  # 3djlchb: What's New opens this fork's releases
+RELEASES = f"https://github.com/{edition.RELEASES_REPO}/releases"
 WHATS_NEW = "What's New"
 
 

@@ -135,6 +135,20 @@ class SavedView:
                        "geometry": bool(getattr(scene, "show_hidden_geometry",
                                                 False))})
 
+    @property
+    def hidden_layers(self) -> list:
+        """The names of the layers this scene hides."""
+        return self._hidden_layers
+
+    @hidden_layers.setter
+    def hidden_layers(self, names) -> None:
+        # 3djlchb: names set from outside — a script, the AI bridge, a
+        # layer renamed or deleted (core.layers rewrites them) — are what
+        # the scene hides now; uids taken for the old names would hide
+        # something else, so they go, and bind_layers takes them again.
+        self._hidden_layers = list(names or [])
+        self.hidden_layer_ids = None
+
     def bind_layers(self, scene) -> None:
         """Upgrade a names-only view to go by layer uid, so a later rename
         cannot lose its hidden layers. Done only when EVERY hidden name is
