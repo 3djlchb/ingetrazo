@@ -345,7 +345,9 @@ class WorkspaceManager(QObject):
 
     # ---- Window ▸ Workspace ---------------------------------------------------------------
     def build_menu(self, parent_menu: QMenu) -> QMenu:
-        menu = QMenu(tr("Workspace"), parent_menu)
+        # «Custom workspace»: upstream has its own Window ▸ Workspace (its
+        # profiles); this one is the edition's arrangements.
+        menu = QMenu(tr("Custom workspace"), parent_menu)
         menu.aboutToShow.connect(lambda m=menu: self._fill_menu(m))
         parent_menu.addMenu(menu)
         self._menu = menu
@@ -357,6 +359,19 @@ class WorkspaceManager(QObject):
         menu.clear()
         if old is not None:
             old.deleteLater()
+        # How the workspaces show on the menu bar's line first, then the
+        # workspaces themselves and a new one.
+        display = QMenu(tr("Display"), menu)
+        menu.addMenu(display)
+        self._display_menu = display
+        vgroup = QActionGroup(display)
+        for view, text in ((VIEW_LIST, tr("Drop-down list")), (VIEW_TABS, tr("Tabs"))):
+            act = display.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(self.view() == view)
+            act.setActionGroup(vgroup)
+            act.triggered.connect(lambda _=False, v=view: self.set_view(v))
+        menu.addSeparator()
         group = QActionGroup(menu)
         for i, name in enumerate(self.names()):
             act = menu.addAction(name)
@@ -368,17 +383,6 @@ class WorkspaceManager(QObject):
         new = menu.addAction(tr("New workspace"))
         new.setStatusTip(tr("A new workspace, starting as a copy of this one."))
         new.triggered.connect(self.new)
-        menu.addSeparator()
-        display = QMenu(tr("Display"), menu)
-        menu.addMenu(display)
-        self._display_menu = display
-        vgroup = QActionGroup(display)
-        for view, text in ((VIEW_LIST, tr("Drop-down list")), (VIEW_TABS, tr("Tabs"))):
-            act = display.addAction(text)
-            act.setCheckable(True)
-            act.setChecked(self.view() == view)
-            act.setActionGroup(vgroup)
-            act.triggered.connect(lambda _=False, v=view: self.set_view(v))
 
     # ---- the bar -----------------------------------------------------------------------------
     @staticmethod

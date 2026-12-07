@@ -510,3 +510,27 @@ def test_reset_the_areas_only_works_with_areas():
         assert win.layout_mode() == "areas" and win._act_reset_areas.isEnabled(),             "opened in areas: active from the start"
     finally:
         _close(win)
+
+
+def test_the_properties_area_tabs_show_the_panels_icons():
+    """Each tab of the Properties area shows its panel's icon — the one the
+    classic tray's tab shows, upstream's — with the name as its tooltip
+    (the name stays the tab's text: panels are found by it)."""
+    win = _window()
+    try:
+        win.set_layout_mode("areas")
+        prop = win._properties_editor
+        bar = prop.tabBar()
+        assert prop.count() >= 3
+        for i in range(prop.count()):
+            dock = next(d for d, w in prop._lent.items() if w is prop.widget(i))
+            icon = prop.icon_at(i)
+            assert not icon.isNull(), dock.windowTitle()
+            if not dock.windowIcon().isNull():           # its own, as the tray's
+                assert icon.cacheKey() == dock.windowIcon().cacheKey()
+            assert prop.tabToolTip(i) == prop.tabText(i) == dock.windowTitle()
+            # an icon's tab: square, the icon and its padding — no text room
+            hint = bar.tabSizeHint(i)
+            assert hint.width() == hint.height() == bar.ICON + 2 * bar.PAD
+    finally:
+        _close(win)
