@@ -2142,6 +2142,7 @@
  "Info": "Информации",
  "IngeTrazo": "IngeTrazo",
  "IngeTrazo (*.igz);;All files (*)": "IngeTrazo (*.igz);;Сите датотеки (*)",
+ "IngeTrazo (*.igz);;SKP (*.skp);;All files (*)": "IngeTrazo (*.igz);;SKP (*.skp);;Сите датотеки (*)",
  "IngeTrazo (this fork)": "IngeTrazo (овој fork)",
  "IngeTrazo asked Windows for the high-performance GPU; it applies the next time you open the program.": "IngeTrazo побара од Windows графички процесор со високи перформанси; ќе важи следниот пат кога ќе ја отворите програмата.",
  "IngeTrazo auto-saves (*.igz)": "Автоматски зачувани копии на IngeTrazo (*.igz)",

@@ -743,6 +743,9 @@ class MainWindow(QMainWindow):
         # model is saved as .igz — opening a .skp file natively should
         # read as opening THAT file (user request).
         self._import_name: Optional[str] = None
+        #: 3djlchb: the imported file itself, for what goes beside it (the
+        #: Animation tab's output folder).
+        self._import_path: Optional[Path] = None
         #: An extension's workspace shown instead of the model, and the model
         #: parked meanwhile; see :meth:`enter_workspace`.
         self._workspace = None
@@ -1355,6 +1358,7 @@ class MainWindow(QMainWindow):
         self.viewport.reset_texture_cache()
         self._current_path = None
         self._import_name = None
+        self._import_path = None
         self._saved_version = -1        # recovered ≠ saved: title shows *
         self.viewport.notify_scene_changed()
         self._sync_style_menu()
@@ -3656,8 +3660,8 @@ class MainWindow(QMainWindow):
         self.layoutModeChanged.emit(mode)
 
     def _build_workspace_ui(self) -> None:
-        """Window ▸ Workspace (after Layout) and the list or tabs on the
-        menu bar's line."""
+        """Window ▸ Custom workspace (before upstream's Workspace) and the
+        list or tabs on the menu bar's line."""
         menu = getattr(self, "_window_menu", None)
         layout_menu = getattr(self, "_layout_menu", None)
         if menu is None:
@@ -3667,8 +3671,14 @@ class MainWindow(QMainWindow):
         # opens unless Window ▸ Panels closed it; new toolbars packed): the
         # last session's state is already back. A workspace's arrangement
         # is put back when the user switches to it.
-        # right after Window ▸ Layout
-        if layout_menu is not None:
+        # Just before upstream's Window ▸ Workspace (its profiles); without
+        # it, right after Window ▸ Layout.
+        profiles = getattr(getattr(self, "workspace_profiles", None), "menu", None)
+        acts = menu.actions()
+        if profiles is not None and profiles.menuAction() in acts:
+            menu.removeAction(ws_menu.menuAction())
+            menu.insertMenu(profiles.menuAction(), ws_menu)
+        elif layout_menu is not None:
             menu.removeAction(ws_menu.menuAction())
             acts = menu.actions()
             idx = acts.index(layout_menu.menuAction()) + 1
@@ -9754,6 +9764,7 @@ class MainWindow(QMainWindow):
 
     _current_path = _doc_attr("path")
     _import_name = _doc_attr("import_name")
+    _import_path = _doc_attr("import_path")    # 3djlchb
     _saved_content = _doc_attr("saved_content")
     _autosaved_version = _doc_attr("autosaved_version")
     _composer = _doc_attr("composer")
@@ -10985,6 +10996,7 @@ class MainWindow(QMainWindow):
             "clean": not self._is_dirty(),
             "path": self._current_path,
             "import_name": self._import_name,
+            "import_path": self._import_path,    # 3djlchb
             "camera": self._camera_dict(),
         }
         self._parked["scene"], self._parked["history"] = vp.set_document(
@@ -11019,6 +11031,7 @@ class MainWindow(QMainWindow):
         self.set_tool_filter(None)
         self._current_path = p["path"]
         self._import_name = p["import_name"]
+        self._import_path = p.get("import_path")   # 3djlchb
         # set_document moved the version on: a model that was saved stays so.
         self._saved_version = (self._doc.viewport.scene.version
                                if p["clean"] else -1)
@@ -11082,6 +11095,7 @@ class MainWindow(QMainWindow):
         self.viewport.reset_texture_cache()
         self._current_path = None
         self._import_name = None
+        self._import_path = None
         self._saved_version = scene.version
         self._start_blank_document()
         self.settle_heap()
@@ -11325,6 +11339,7 @@ class MainWindow(QMainWindow):
         self._current_path = path
         self._remember_recent(path)
         self._import_name = None
+        self._import_path = None
         self._autosaved_version = None
         # A recovered drawing is NOT the file on disk yet: keep it dirty so
         # the title shows * and Ctrl+S makes it real (the slot stays until
@@ -12267,6 +12282,7 @@ class MainWindow(QMainWindow):
         dlg.close()
         self.viewport.update()
         self._import_name = path.name
+        self._import_path = path  # 3djlchb: its folder too
         self._update_title()
         self._report_import(path.name, moved.get("offset"))
         return True
@@ -12285,6 +12301,7 @@ class MainWindow(QMainWindow):
         dlg.close()
         self.viewport.update()
         self._import_name = path.name
+        self._import_path = path  # 3djlchb: its folder too
         self._update_title()
         self._report_import(path.name, moved.get("offset"))
         return True
@@ -12325,6 +12342,7 @@ class MainWindow(QMainWindow):
                 dlg.close()
                 self.viewport.update()
                 self._import_name = skp.name
+                self._import_path = skp  # 3djlchb: its folder too
                 self._update_title()
                 from core.windows_recent import add_recent_document
                 add_recent_document(skp)
@@ -12613,6 +12631,7 @@ class MainWindow(QMainWindow):
         dlg.close()
         self.viewport.update()
         self._import_name = path.name
+        self._import_path = path  # 3djlchb: its folder too
         self._update_title()
         self._report_import(path.name, moved.get("offset"))
         return True
@@ -12691,6 +12710,7 @@ class MainWindow(QMainWindow):
         dlg.close()
         self.viewport.update()
         self._import_name = path.name
+        self._import_path = path  # 3djlchb: its folder too
         self._update_title()
         self._report_import(path.name, moved.get("offset"))
         return True
@@ -13194,6 +13214,7 @@ class MainWindow(QMainWindow):
         self._on_zoom_extents()
         self.viewport.update()
         self._import_name = shown.name
+        self._import_path = shown  # 3djlchb: its folder too
         self._update_title()
         msg = tr("Imported {name}: {edges} edges in {groups} tagged groups",
                  name=shown.name, edges=stats.get("edges", 0),

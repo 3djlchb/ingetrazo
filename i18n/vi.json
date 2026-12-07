@@ -2152,6 +2152,7 @@
  "Info": "Thông tin",
  "IngeTrazo": "IngeTrazo",
  "IngeTrazo (*.igz);;All files (*)": "IngeTrazo (*.igz);;Tất cả tệp (*)",
+ "IngeTrazo (*.igz);;SKP (*.skp);;All files (*)": "IngeTrazo (*.igz);;SKP (*.skp);;Tất cả tệp (*)",
  "IngeTrazo (this fork)": "IngeTrazo (fork này)",
  "IngeTrazo asked Windows for the high-performance GPU; it applies the next time you open the program.": "IngeTrazo yêu cầu Windows cung cấp GPU hiệu suất cao; nó sẽ áp dụng vào lần tiếp theo bạn mở chương trình.",
  "IngeTrazo auto-saves (*.igz)": "IngeTrazo tự động lưu (*.igz)",

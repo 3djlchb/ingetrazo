@@ -3012,6 +3012,25 @@ def _panel_levels(p, ink):
     p.restore()
 
 
+def _panel_animation(p, ink):
+    # 3djlchb: the Animation tab — a frame of film, its perforations along
+    # both edges, and «play» in the accent: frames that become a video.
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(6, 9, 36, 30), 3, 3)
+    p.drawLine(QPointF(6, 15), QPointF(42, 15))
+    p.drawLine(QPointF(6, 33), QPointF(42, 33))
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(ink)
+    for x in (11, 19, 27, 35):
+        p.drawRect(QRectF(x, 10.8, 3, 2.6))
+        p.drawRect(QRectF(x, 34.6, 3, 2.6))
+    p.setBrush(_accent())
+    p.drawPolygon(QPolygonF([QPointF(20, 18.5), QPointF(30, 24),
+                             QPointF(20, 29.5)]))
+    p.restore()
+
+
 def _sheet_layout(p, ink):
     # A sheet: its drawing frame, a view inside, the title block in the
     # accent at the bottom right (the composer's Layout tab).
@@ -3196,6 +3215,7 @@ _DRAW = {
     "panel_ai": _panel_ai, "panel_render": _panel_render,
     "panel_solid_inspector": _panel_solid_inspector,
     "panel_levels": _panel_levels, "panel_options": _panel_options,
+    "panel_animation": _panel_animation,          # 3djlchb
     "layers_panel": _layers_panel, "layers_make_active": _layers_make_active,
     "layers_isolate": _layers_isolate, "layers_hide": _layers_hide,
     "layers_lock": _layers_lock, "layers_show_all": _layers_show_all,
