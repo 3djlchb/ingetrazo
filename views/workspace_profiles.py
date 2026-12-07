@@ -55,8 +55,11 @@ class WorkspaceProfiles:
             return
         st = QSettings()
         prefix = "workspace_profiles/" + self.current
-        st.setValue(prefix + "/state", self.window.saveState())
-        hidden = [d.objectName() for d in self.window._sidebar_docks() if d.isHidden()]
+        st.setValue(prefix + "/state", _classic_state(self.window))
+        # 3djlchb: with areas every dock is hidden, its panel lent to the
+        # Properties area — all of them were saved as closed, and the
+        # area came up empty at the next start.
+        hidden = self.window.sidebar_hidden_names()
         st.setValue(prefix + "/hidden", hidden)
         st.setValue("ui/hidden_trays", hidden)
         for side, action, remembered in (
@@ -138,15 +141,29 @@ class WorkspaceProfiles:
         else:
             win.restore_default_toolbars()
             win.restore_default_trays()
+        if getattr(win, "area_manager", None) is not None:
+            # 3djlchb: the profile's classic look, for leaving the areas;
+            # its panels go into the Properties area, not beside it.
+            win._classic_state = win.saveState()
+            win.settle_trays_in_areas()
         # Keep the existing panel-persistence mechanism authoritative.
-        hidden = [d.objectName() for d in win._sidebar_docks() if d.isHidden()]
+        hidden = win.sidebar_hidden_names()
         st.setValue("ui/hidden_trays", hidden)
         self.current = key
         self.restore_controls(fresh=True)
         self.actions[key].setChecked(True)
         self.save()
-        st.setValue("ui/window_state", win.saveState())
+        st.setValue("ui/window_state", _classic_state(win))
         win._toolbar_wrap_timer.start()
+
+
+def _classic_state(window):
+    """The window's dock arrangement to keep: with areas, the classic one
+    put aside when they came in (3djlchb; the docks are all hidden then)."""
+    if getattr(window, "area_manager", None) is not None \
+            and getattr(window, "_classic_state", None) is not None:
+        return window._classic_state
+    return window.saveState()
 
 
 def show_intro(window) -> None:

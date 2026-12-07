@@ -665,7 +665,8 @@ class PropertiesEditor(QTabWidget):
         self.setUsesScrollButtons(True)
         self._lent: dict = {}                   # dock → its widget
         from PySide6.QtCore import QSettings as _S
-        hidden = window._hidden_tray_names(_S())
+        # Never none of them: see MainWindow._area_hidden_tray_names.
+        hidden = window._area_hidden_tray_names()
         front = next((d for d in window._sidebar_docks()
                       if d.isVisible() and not d.visibleRegion().isEmpty()), None)
         for dock in window._sidebar_docks():
