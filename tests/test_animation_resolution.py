@@ -23,6 +23,19 @@ def _fresh_presets():
     QSettings().remove(PRESETS_KEY)
 
 
+@pytest.fixture(autouse=True)
+def _no_window_arrangement_left():
+    """These tests resize the window (1100 × 760, a 1001 × 703 viewport):
+    closing it saved that arrangement, and the windows of later tests came
+    back with it — upstream's test_ctrl_guide_toggle then found the status
+    bar too narrow for its «Ctrl =» clause. Nothing is left behind."""
+    from PySide6.QtCore import QSettings
+    yield
+    st = QSettings()
+    for key in ("ui/window_state", "ui/window_geometry"):
+        st.remove(key)
+
+
 def _window():
     from views.main_window import MainWindow
     win = MainWindow()
