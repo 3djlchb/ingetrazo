@@ -523,14 +523,29 @@ class AreaManager(QWidget):
 
 class SideTabBar(QTabBar):
     """The narrow strip of tabs on the left edge of the panel, as Blender's
-    region tabs: each name written down the strip (top to bottom), the
-    current one lit, the strip part of the area — not a block beside it."""
+    region tabs: each panel's icon — the one its tab has in the classic
+    tray, upstream's — upright down the strip, the current one lit, the
+    strip part of the area — not a block beside it. The name stays the
+    tab's text (panels are found by it) and is its tooltip; a panel with
+    no icon shows its name written down the strip."""
 
-    PAD = 8           # across the strip, each side of the text
+    PAD = 8           # across the strip, each side of the text or icon
     GAP = 14          # along it, each end of the text
+    ICON = 20         # main_window.DOCK_TAB_ICON_PX: the tray tabs' icon size
+
+    def _icon(self, index):
+        """The panel's own icon, read as it is now: redrawn with the theme
+        or the accent, it is never stale here."""
+        from PySide6.QtGui import QIcon
+        icon_at = getattr(self.parent(), "icon_at", None)
+        icon = icon_at(index) if icon_at is not None else QIcon()
+        return icon if not icon.isNull() else self.tabIcon(index)
 
     def tabSizeHint(self, index):
         from PySide6.QtCore import QSize
+        if not self._icon(index).isNull():
+            side = self.ICON + 2 * self.PAD
+            return QSize(side, side)
         fm = self.fontMetrics()
         return QSize(fm.height() + self.PAD,
                      fm.horizontalAdvance(self.tabText(index)) + 2 * self.GAP)
@@ -539,7 +554,8 @@ class SideTabBar(QTabBar):
         return self.tabSizeHint(index)
 
     def paintEvent(self, _event):
-        from PySide6.QtGui import QColor, QPainter, QPalette
+        from PySide6.QtCore import QPoint, QRect, QSize
+        from PySide6.QtGui import QColor, QIcon, QPainter, QPalette
         painter = QPainter(self)
         pal = self.palette()
         base = pal.color(QPalette.Window)
@@ -553,6 +569,14 @@ class SideTabBar(QTabBar):
                 painter.fillRect(r.x(), r.y(), 2, r.height(), QColor("#3b82f6"))
             elif r.contains(self.mapFromGlobal(self.cursor().pos())):
                 painter.fillRect(r, base.lighter(115) if dark else base.darker(110))
+            icon = self._icon(i)
+            if not icon.isNull():
+                # Upright and centred, whichever way the strip runs.
+                box = QRect(QPoint(0, 0), QSize(self.ICON, self.ICON))
+                box.moveCenter(r.center())
+                icon.paint(painter, box, Qt.AlignCenter,
+                           QIcon.Normal if self.isTabEnabled(i) else QIcon.Disabled)
+                continue
             painter.save()
             painter.setPen(pal.color(QPalette.WindowText if current else QPalette.Text))
             # Down the strip, top to bottom: turned a quarter clockwise.
@@ -677,8 +701,25 @@ class PropertiesEditor(QTabWidget):
             return
         widget.setParent(None)
         self._lent[dock] = widget
-        self.addTab(widget, dock.windowTitle())
+        at = self.addTab(widget, dock.windowTitle())
+        self.setTabToolTip(at, dock.windowTitle())      # the icon is what shows
         widget.show()
+
+    def icon_at(self, index):
+        """The icon of the panel in tab ``index``: its dock's, as the
+        classic tray's tab shows it (upstream's tool icons)."""
+        from PySide6.QtGui import QIcon
+        widget = self.widget(index)
+        dock = next((d for d, w in self._lent.items() if w is widget), None)
+        if dock is None:
+            return QIcon()
+        icon = dock.windowIcon()
+        if icon.isNull():
+            # A panel that brought none (an extension's): its initial, as
+            # upstream draws it on the tray's tab (_settle_tab_icons).
+            from views.icons import letter_icon
+            icon = letter_icon(dock.windowTitle())
+        return icon
 
     def set_shown(self, dock, shown: bool) -> None:
         """Window ▸ Panels in the areas layout: a tab here, or not."""

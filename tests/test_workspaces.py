@@ -58,12 +58,16 @@ def test_one_workspace_to_start_and_its_menu_after_layout():
         assert ws.names() == ["Workspace 1"] and ws.current == 0
         acts = [a.text() for a in win._window_menu.actions()]
         i = acts.index("Window layout")
-        assert acts[i + 1] == "Workspace", "right after Layout"
+        # Its own name: upstream has a Window ▸ Workspace of its own.
+        assert acts[i + 1] == "Custom workspace", "right after Layout"
+        assert acts.count("Custom workspace") == 1
         ws._fill_menu(ws._menu)
         items = [a.text() for a in ws._menu.actions()]
-        assert items[0] == "Workspace 1" and "New workspace" in items
-        assert items[-1] == "Display"
-        display = ws._menu.actions()[-1].menu()
+        # Display first, then the workspaces and a new one.
+        assert items[0] == "Display"
+        assert "Workspace 1" in items and items[-1] == "New workspace"
+        assert items.index("Display") < items.index("Workspace 1")
+        display = ws._menu.actions()[0].menu()
         assert [a.text() for a in display.actions()] == ["Drop-down list", "Tabs"]
     finally:
         _close(win)
