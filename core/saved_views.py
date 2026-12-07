@@ -52,6 +52,14 @@ class SavedView:
         #: by an older IngeTrazo still understands).
         self.hidden_layer_ids = (list(hidden_layer_ids)
                                  if hidden_layer_ids is not None else None)
+        # 3djlchb: the names the uids above were taken for. Names changed
+        # since — by a script, the AI bridge, a layer renamed or deleted
+        # (core.layers rewrites them) — are what the scene hides now, and
+        # the uids are not read (see apply_state). Public, so a snapshot
+        # (History's SnapshotImport) keeps it with the names.
+        self.bound_layer_names = (list(self.hidden_layers)
+                                  if self.hidden_layer_ids is not None
+                                  else None)
         #: Display-style snapshot (core.style.Style.to_dict()) or ``None`` —
         #: a scene remembers the style it was saved with.
         self.style = dict(style) if style else None
@@ -135,20 +143,6 @@ class SavedView:
                        "geometry": bool(getattr(scene, "show_hidden_geometry",
                                                 False))})
 
-    @property
-    def hidden_layers(self) -> list:
-        """The names of the layers this scene hides."""
-        return self._hidden_layers
-
-    @hidden_layers.setter
-    def hidden_layers(self, names) -> None:
-        # 3djlchb: names set from outside — a script, the AI bridge, a
-        # layer renamed or deleted (core.layers rewrites them) — are what
-        # the scene hides now; uids taken for the old names would hide
-        # something else, so they go, and bind_layers takes them again.
-        self._hidden_layers = list(names or [])
-        self.hidden_layer_ids = None
-
     def bind_layers(self, scene) -> None:
         """Upgrade a names-only view to go by layer uid, so a later rename
         cannot lose its hidden layers. Done only when EVERY hidden name is
@@ -163,6 +157,7 @@ class SavedView:
                 return
             ids.append(ly.uid)
         self.hidden_layer_ids = ids
+        self.bound_layer_names = list(self.hidden_layers)
 
     def take_camera(self, camera) -> None:
         """Keep ``camera`` as this scene's camera — and nothing else: the
@@ -234,7 +229,9 @@ class SavedView:
     def apply_state(self, scene, put_style=None) -> None:
         """Everything but the camera: layers, style, section, geographic
         layers, shadows, hidden objects. ``put_style`` as in :meth:`apply`."""
-        if self.hidden_layer_ids is not None:
+        if (self.hidden_layer_ids is not None
+                and sorted(self.hidden_layers)
+                == sorted(getattr(self, "bound_layer_names", None) or [])):
             hidden_ids = set(self.hidden_layer_ids)
             for ly in scene.layers:
                 ly.visible = ly.uid not in hidden_ids
