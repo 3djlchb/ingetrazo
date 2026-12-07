@@ -72,7 +72,7 @@ jobs:
           # textos guía PR #203). Pineado por SHA para builds
           # reproducibles; avanzar el SHA cuando upstream traiga algo
           # que necesitemos.
-          pip install "openskp @ git+https://github.com/iamahsanmehmood/openskp@291700bc213655a00461838de71e5f206311e619#subdirectory=packages/python"
+          pip install "openskp @ git+https://github.com/iamahsanmehmood/openskp@1d8c759a0a2a1313a9f7dc66b0e0fee0a46dba72#subdirectory=packages/python"
           python -c "import openskp, openskp.legacy; print('openskp OK:', openskp.__name__)" 
 
       # El motor Rust (rust/ingetrazo_core, Preferencias ▸
@@ -89,17 +89,29 @@ jobs:
           pip install "$RUNNER_TEMP"/wheels/ingetrazo_core-*.whl
           INGETRAZO_RUST=1 python -c "import core._native as n; assert n.native is not None; print('motor:', n.engine())"
 
+      # La miniatura de los .igz en el Explorador (installer/thumbnail): la
+      # DLL que lee el thumbnail.png del documento, con el MSVC del runner.
+      # Si no compila o sus pruebas fallan, falla aquí: el instalador la
+      # registra y no debe salir sin ella.
+      - name: Miniaturas de .igz (proveedor del Explorador)
+        shell: cmd
+        run: |
+          call installer\thumbnail\build.cmd || exit /b 1
+          pip install pytest || exit /b 1
+          set QT_QPA_PLATFORM=offscreen
+          python -m pytest tests/test_igz_thumbnail_handler.py -q || exit /b 1
+
       # DWG en Windows (#101): el dwg2dxf.exe OFICIAL de LibreDWG (su
       # release win64, mingw), con las dos DLL que carga — nada más del zip.
-      # Hash medido el 2026-09-28 (su dist.sha256 no lista los zips): si
+      # Hash de su dist.sha256 (0.15, 2026-11-28; la 0.14.8597 se retiró ese día): si
       # cambia, falla aquí en vez de empaquetar otra cosa. Mismo resultado
       # que el binario de Linux sobre un DWG real (10 084 entidades, 65 capas).
       - name: Conversor DWG (LibreDWG win64)
         shell: bash
         run: |
           set -e
-          V=0.14.8597
-          SHA=7fee5c67c4f451f0542c0d6a3b12e91e99b15faf363fbf8b98ad84bac17ddfa2
+          V=0.15
+          SHA=d1470a554df855d6adc6423e6e6dc564ff1ac64506d552c34816ce6b454e23da
           curl -fsSL -o "$RUNNER_TEMP/ldwg.zip" \
             "https://github.com/LibreDWG/libredwg/releases/download/$V/libredwg-$V-win64.zip"
           echo "$SHA  $RUNNER_TEMP/ldwg.zip" | sha256sum -c -

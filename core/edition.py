@@ -41,6 +41,14 @@ DATA_DIR = ORGANIZATION
 DATA_DIR_LOWER = DESKTOP_ID
 #: Where the update check looks («ingelibre/ingetrazo» in the official one).
 RELEASES_REPO = "3djlchb/ingetrazo"
+#: Windows AppUserModelID: the taskbar button and its recent files
+#: («IngeTrazo.IngeTrazo» in the official build; installer/ingetrazo.iss
+#: writes the same as MyAppUserModelID).
+WINDOWS_APP_ID = "IngeTrazo3djlchb.IngeTrazo3djlchb"
+#: CLSID of the .igz thumbnail handler (installer/thumbnail): its own, or
+#: installing or removing one build would take the other's thumbnails
+#: (the official build's is {78547A98-072B-4C96-98A2-EFE80F7C48FA}).
+WINDOWS_THUMBNAIL_CLSID = "F13E98C4-55C8-4572-BB09-DA18E4A015E1"
 
 _adopted = False
 

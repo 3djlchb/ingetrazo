@@ -18,7 +18,12 @@ from views.areas import (DEFAULT_LAYOUT, EMPTY, LAYOUT_KEY, MODE_KEY, VIEWPORT,
 @pytest.fixture(autouse=True)
 def _fresh_layout():
     from views.workspace import CURRENT_KEY, LIST_KEY, VIEW_KEY
-    keys = (MODE_KEY, LAYOUT_KEY, LIST_KEY, CURRENT_KEY, VIEW_KEY)
+    # The window's arrangement too: a test that leaves a dock open (the
+    # Terrain profile below) saves it on close, and the windows of the
+    # tests after it came back with it — test_eye_lock_on_selection's
+    # Ctrl+click missed its row whenever it ran after this file.
+    keys = (MODE_KEY, LAYOUT_KEY, LIST_KEY, CURRENT_KEY, VIEW_KEY,
+            "ui/window_state", "ui/window_geometry")
     st = QSettings()
     for k in keys:
         st.remove(k)

@@ -101,13 +101,45 @@ def layer_counts(scene, *, photo: bool = True) -> dict[str, int]:
     import numpy as np
 
     from core import lazy_mesh
+    from core.mesh import Edge as _Edge, Face as _Face
 
     tally: Counter = Counter()          # raw names; None folds in at the end
     for mesh in iter_meshes(scene):
         plan = lazy_mesh.plan_of(mesh)
         if plan is None:
-            tally.update(layer_of(f) for f in mesh.faces)
-            tally.update(layer_of(e) for e in mesh.edges)
+            # The plain mesh's own faces and edges read in place (a call to
+            # layer_of each was ~0.1 s of every refresh in a 9 674-face
+            # group, night of 19-11); the names fold into the default
+            # below exactly as layer_of folds them. Anything else asks.
+            faces, edges = mesh.faces, mesh.edges
+            # Kept on the mesh while nothing says it changed (its serial,
+            # counts and the marks a layer or paint change leaves): every
+            # change of the scene counted the ~110 000 faces of a dozen
+            # library models again, ~0.35 s after a hide (28-11).
+            key = (getattr(mesh, "_mut_serial", None), len(faces),
+                   len(edges), getattr(mesh, "_flags_gen", 0))
+            keep = (key[0] is not None
+                    and not getattr(mesh, "_attrs_dirty", False)
+                    and mesh is not getattr(scene, "mesh", None))
+            memo = getattr(mesh, "_layer_tally", None)
+            if keep and memo is not None and memo[0] == key:
+                tally.update(memo[1])
+                continue
+            own: Counter = Counter()
+            if all(type(f) is _Face for f in faces):
+                own.update(f.attrs.get("layer") for f in faces)
+            else:
+                own.update(layer_of(f) for f in faces)
+            if all(type(e) is _Edge for e in edges):
+                own.update(e.layer for e in edges)
+            else:
+                own.update(layer_of(e) for e in edges)
+            tally.update(own)
+            if keep:
+                try:
+                    mesh._layer_tally = (key, own)
+                except AttributeError:
+                    pass
             continue
         tally.update(plan.layer)
         src = mesh.__dict__["_deferred_source"]
@@ -183,6 +215,9 @@ def used_materials(scene) -> set[str]:
             name = f.attrs.get("mat")
             if name:
                 used.add(name)
+        for edge in mesh.edges:
+            if edge.material and edge.material.get("mat"):
+                used.add(edge.material["mat"])
     # A group's own paint (issue #47) lives on the group, not on its faces:
     # Purge used to delete a material that only a group wore (issue #133).
     from core.group import iter_placements
