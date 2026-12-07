@@ -51,15 +51,15 @@ def _leaves(d):
     return [d["editor"]]
 
 
-def test_one_workspace_to_start_and_its_menu_after_layout():
+def test_one_workspace_to_start_and_its_menu_before_upstreams():
     win = _window()
     try:
         ws = win.workspaces
         assert ws.names() == ["Workspace 1"] and ws.current == 0
         acts = [a.text() for a in win._window_menu.actions()]
-        i = acts.index("Window layout")
-        # Its own name: upstream has a Window ▸ Workspace of its own.
-        assert acts[i + 1] == "Custom workspace", "right after Layout"
+        # Its own name, just before upstream's own Window ▸ Workspace.
+        i = acts.index("Workspace")
+        assert acts[i - 1] == "Custom workspace", "right before Workspace"
         assert acts.count("Custom workspace") == 1
         ws._fill_menu(ws._menu)
         items = [a.text() for a in ws._menu.actions()]

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QProcess
+from PySide6.QtCore import QProcess, QProcessEnvironment
 
 from core.i18n import tr
 
@@ -15,6 +15,15 @@ CODECS = {"H.264": "libx264", "H.265 / HEVC": "libx265"}
 
 class FFmpegExporterError(RuntimeError):
     pass
+
+
+def process_environment() -> QProcessEnvironment:
+    """``ffmpeg_tools.ffmpeg_env`` as QProcess takes it."""
+    from .ffmpeg_tools import ffmpeg_env
+    env = QProcessEnvironment()
+    for key, value in ffmpeg_env().items():
+        env.insert(str(key), str(value))
+    return env
 
 
 class FFmpegExporter:
@@ -43,6 +52,9 @@ class FFmpegExporter:
         output_file.parent.mkdir(parents=True, exist_ok=True)
         proc = QProcess()
         proc.setProgram(self.ffmpeg_path)
+        # The user's environment, not the bundle's LD_LIBRARY_PATH: with it
+        # a system ffmpeg could not start from the Linux packages.
+        proc.setProcessEnvironment(process_environment())
         proc.setArguments(self.arguments(frames_dir, fps, output_file, crf,
                                          preset, codec))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)

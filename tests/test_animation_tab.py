@@ -89,6 +89,96 @@ def test_a_picked_ffmpeg_wins(monkeypatch, tmp_path):
     assert ft.FFmpegManager(tmp_path).find() == str(exe)
 
 
+def test_the_newest_release_build_is_downloaded_whatever_its_number():
+    """BtbN renames its release builds with every FFmpeg release: the fixed
+    n9.0 name the tab asked for answered 404 and nothing downloaded."""
+    from plugins.igz_animacion import ffmpeg_tools as ft
+    names = ["ffmpeg-master-latest-linux64-gpl.tar.xz",
+             "ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz",
+             "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz",
+             "ffmpeg-n9.1-latest-linux64-lgpl-9.1.tar.xz",
+             "ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz",
+             "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+             "ffmpeg-n10.0-latest-win64-gpl-10.0.zip"]
+    assert ft.pick_btbn_asset(names, "linux64", "tar.xz") == \
+        "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz"
+    assert ft.pick_btbn_asset(names, "win64", "zip") == \
+        "ffmpeg-n10.0-latest-win64-gpl-10.0.zip"
+    assert ft.pick_btbn_asset(names, "linuxarm64", "tar.xz") is None
+
+
+def test_without_the_release_list_the_master_build_is_downloaded(monkeypatch):
+    from plugins.igz_animacion import ffmpeg_tools as ft
+    monkeypatch.setattr(ft, "_platform_key", lambda: "linux")
+    monkeypatch.setattr(ft, "_machine", lambda: "x86_64")
+    url, kind = ft.ffmpeg_download_spec(asset_names=[])
+    assert url == ft.BTBN_BASE + "ffmpeg-master-latest-linux64-gpl.tar.xz"
+    assert kind == "tar.xz"
+    monkeypatch.setattr(ft, "_platform_key", lambda: "windows")
+    url, kind = ft.ffmpeg_download_spec(
+        asset_names=["ffmpeg-n9.1-latest-win64-gpl-9.1.zip"])
+    assert url.endswith("/ffmpeg-n9.1-latest-win64-gpl-9.1.zip") and kind == "zip"
+
+
+def test_ffmpeg_runs_without_the_bundles_library_path(monkeypatch):
+    """The Linux packages point LD_LIBRARY_PATH at IngeTrazo's own
+    libraries; ffmpeg gets the user's back (and the exporter passes it)."""
+    from plugins.igz_animacion import ffmpeg_tools as ft
+    from plugins.igz_animacion.exporter import process_environment
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/ingetrazo/_internal")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/home/me/lib")
+    assert ft.ffmpeg_env()["LD_LIBRARY_PATH"] == "/home/me/lib"
+    assert "LD_LIBRARY_PATH_ORIG" not in ft.ffmpeg_env()
+    assert process_environment().value("LD_LIBRARY_PATH") == "/home/me/lib"
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="shell scripts")
+def test_an_installed_ffmpeg_is_found_off_the_path_and_a_broken_one_skipped(
+        tmp_path, monkeypatch):
+    """A desktop launcher's PATH may lack ~/.local/bin (and Snap's,
+    Homebrew's folders); an ffmpeg that does not start is not «found»."""
+    from plugins.igz_animacion import ffmpeg_tools as ft
+    broken, good = tmp_path / "broken", tmp_path / "good"
+    broken.mkdir()
+    good.mkdir()
+    (broken / "ffmpeg").write_text("#!/bin/sh\nexit 127\n")
+    (good / "ffmpeg").write_text("#!/bin/sh\necho 'ffmpeg version 9.1'\n")
+    for d in (broken, good):
+        (d / "ffmpeg").chmod(0o755)
+    monkeypatch.setattr(ft, "_RUNS", {})
+    monkeypatch.setattr(ft.shutil, "which", lambda name: str(broken / "ffmpeg"))
+    monkeypatch.setattr(ft, "_usual_dirs", lambda: [tmp_path / "none", good])
+    assert ft.system_ffmpeg() == str(good / "ffmpeg")
+    monkeypatch.setattr(ft, "_usual_dirs", lambda: [])
+    assert ft.system_ffmpeg() is None
+
+
+def test_the_output_goes_beside_an_opened_skp(tmp_path):
+    """A .skp opened directly: the «Secuencia» folder goes beside it, and
+    beside the .igz once the model is saved as one."""
+    import shutil
+    from PySide6.QtWidgets import QApplication
+    skp = tmp_path / "plaza" / "modelo.skp"
+    skp.parent.mkdir()
+    shutil.copy(Path(__file__).parent / "data" / "test_export.skp", skp)
+    win, vp, panel = _window()
+    try:
+        assert win.open_path(skp)
+        QApplication.processEvents()
+        panel._poll()
+        assert win._import_path == skp
+        assert panel._default_output_dir() == skp.parent.resolve() / "Secuencia"
+        assert panel.igz_path.text() == str(skp.resolve())
+        assert panel._default_video_name() == "modelo_animacion.mp4"
+        saved = tmp_path / "otra" / "plaza.igz"
+        saved.parent.mkdir()
+        win._current_path = saved
+        panel._poll()
+        assert panel._default_output_dir() == saved.parent.resolve() / "Secuencia"
+    finally:
+        _close(win)
+
+
 def test_blender_frames_carry_the_animation_sampling():
     """sync_request asked for the viewport Sync's 8–16 preview samples."""
     from core.camera import OrbitCamera as Camera
@@ -1073,5 +1163,18 @@ def test_the_consoles_copy_and_clear_never_overlap_in_a_narrow_tray():
         assert clear.geometry().top() > copy.geometry().top(),             "too narrow for both: Clear wraps under Copy"
         row.hide()
         row.setParent(panel)
+    finally:
+        _close(win)
+
+
+def test_the_animation_tab_has_an_icon_of_its_own():
+    """Its tab showed the letter «A»: it draws a film frame now."""
+    from views.icons import tool_icon
+    win, vp, panel = _window()
+    try:
+        assert not tool_icon("panel_animation").isNull()
+        dock = win._igz_animacion_runtime["side_dock"]
+        assert dock.property("ingetrazo_icon") is True
+        assert not dock.windowIcon().isNull()
     finally:
         _close(win)

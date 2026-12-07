@@ -2143,6 +2143,7 @@
  "Info": "信息",
  "IngeTrazo": "IngeTrazo",
  "IngeTrazo (*.igz);;All files (*)": "IngeTrazo (*.igz);;所有文件 (*)",
+ "IngeTrazo (*.igz);;SKP (*.skp);;All files (*)": "IngeTrazo (*.igz);;SKP (*.skp);;所有文件 (*)",
  "IngeTrazo (this fork)": "IngeTrazo（此分支）",
  "IngeTrazo asked Windows for the high-performance GPU; it applies the next time you open the program.": "IngeTrazo 已向 Windows 请求高性能 GPU；它将在您下次打开程序时生效。",
  "IngeTrazo auto-saves (*.igz)": "IngeTrazo 自动保存 (*.igz)",

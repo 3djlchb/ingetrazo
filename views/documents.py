@@ -37,6 +37,9 @@ class Document:
         self.path: Optional[Path] = None
         #: The imported file's name, shown until the model is saved as .igz.
         self.import_name: Optional[str] = None
+        #: 3djlchb: the imported file itself (its folder is where the
+        #: Animation tab writes until the model is saved as .igz).
+        self.import_path: Optional[Path] = None
         #: Content version at the last save (see MainWindow._saved_version).
         self.saved_content: int = 0
         #: Scene version the auto-save last wrote, or None.

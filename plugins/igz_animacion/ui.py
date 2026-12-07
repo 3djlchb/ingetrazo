@@ -59,6 +59,10 @@ from .sampling import (
 RENDER_VIEWPORT, RENDER_BLENDER = 0, 1
 #: Output kinds, by the index the document stores (``settings.file_type``).
 OUT_IMAGES, OUT_VIDEO, OUT_BOTH = 0, 1, 2
+#: What the «Document» the output goes beside may be: the .igz, or the file
+#: the model was imported from while it is not saved as one (3djlchb).
+DOCUMENT_SUFFIXES = (".igz", ".skp", ".dae", ".dxf", ".dwg", ".obj", ".stl",
+                     ".glb", ".gltf")
 FPS_PRESETS = (6, 8, 12, 23.98, 24, 25, 29.97, 30, 50, 59.94, 60, 120, 240)
 #: QSettings prefix of the sections' open / folded state.
 _SECTION_KEY = "igz_animacion/open_"
@@ -947,7 +951,14 @@ class AnimacionPanel(QWidget):
             self._load_document_data()
             self.refresh_scenes()
             self._refresh_output_defaults(force=True)
+            self._doc_path_seen = self._document_path()
             return
+        doc_path = self._document_path()
+        if doc_path != getattr(self, "_doc_path_seen", None):
+            # Same scene, another file: a .skp opened into the blank
+            # project, or the model saved as an .igz somewhere else.
+            self._doc_path_seen = doc_path
+            self._refresh_output_defaults()
         if not self._save_timer.isActive():
             raw = self._raw_document()
             text = json.dumps(raw, sort_keys=True, default=str)
@@ -1124,15 +1135,22 @@ class AnimacionPanel(QWidget):
 
     # ---- Paths and names -----------------------------------------------------
     def _document_path(self) -> Path | None:
+        """The file the project in front comes from: its .igz, or — until
+        it is saved as one — the file it was imported from (a .skp opened
+        directly), so the output goes beside the model the user opened."""
         window = getattr(self.app, "window", None)
-        value = getattr(window, "_current_path", None)
-        if not value:
-            return None
-        try:
-            p = Path(str(value)).expanduser()
-            return p.resolve() if p.suffix.lower() == ".igz" else None
-        except (TypeError, ValueError, OSError):
-            return None
+        for attr in ("_current_path", "_import_path"):
+            value = getattr(window, attr, None)
+            if not value:
+                continue
+            try:
+                p = Path(str(value)).expanduser()
+                if attr == "_current_path" and p.suffix.lower() != ".igz":
+                    continue
+                return p.resolve()
+            except (TypeError, ValueError, OSError):
+                continue
+        return None
 
     def _document_path_string(self):
         path = self._document_path()
@@ -1143,7 +1161,7 @@ class AnimacionPanel(QWidget):
         if raw:
             try:
                 p = Path(raw).expanduser()
-                if p.suffix.lower() == ".igz":
+                if p.suffix.lower() in DOCUMENT_SUFFIXES:
                     return p
             except (TypeError, ValueError, OSError):
                 pass
@@ -1212,7 +1230,7 @@ class AnimacionPanel(QWidget):
         current = self.igz_path.text().strip() or self._document_path_string() or str(Path.home())
         p, _ = QFileDialog.getOpenFileName(
             self, tr("Choose the .igz file"), current,
-            tr("IngeTrazo (*.igz);;All files (*)"))
+            tr("IngeTrazo (*.igz);;SKP (*.skp);;All files (*)"))
         if p:
             self.igz_path.setText(str(Path(p).resolve()))
             self._igz_path_edited = True

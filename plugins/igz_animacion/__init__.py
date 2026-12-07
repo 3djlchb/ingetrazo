@@ -30,7 +30,8 @@ def setup(app):
         return lambda: app.show_panel(dock)
 
     panel = AnimacionPanel(app)
-    side_dock = app.add_panel(tr("Animation"), panel, name="animacion")
+    side_dock = app.add_panel(tr("Animation"), panel, name="animacion",
+                              icon="panel_animation")
     panel.set_dock(side_dock)
 
     # The shared clock, whenever the Timeline extension is there (it may
