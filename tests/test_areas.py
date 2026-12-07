@@ -534,3 +534,82 @@ def test_the_properties_area_tabs_show_the_panels_icons():
             assert hint.width() == hint.height() == bar.ICON + 2 * bar.PAD
     finally:
         _close(win)
+
+
+@pytest.fixture
+def _profiles_clean():
+    st = QSettings()
+    keys = ("ui/hidden_trays", "ui/known_trays")
+    for k in keys:
+        st.remove(k)
+    st.remove("workspace_profiles")
+    yield st
+    for k in keys:
+        st.remove(k)
+    st.remove("workspace_profiles")
+
+
+def test_closing_in_areas_with_a_workspace_profile_keeps_the_panels(_profiles_clean):
+    """A workspace profile chosen (Window ▸ Workspace ▸ CAD…) saved every
+    tray as closed when the window closed in areas — each dock is hidden
+    there, its panel lent to the Properties area — and from the next start
+    on the Properties area was empty (Jose, 06-12)."""
+    st = _profiles_clean
+    st.setValue("workspace_profiles/current", "cad")
+    st.setValue(MODE_KEY, "areas")
+    win = _window()
+    try:
+        assert win.area_manager is not None
+        assert win.workspace_profiles.enabled
+        win._save_window_settings()
+        hidden = st.value("ui/hidden_trays", []) or []
+        assert "tray_properties" not in hidden
+        assert "tray_properties" not in (
+            st.value("workspace_profiles/cad/hidden", []) or [])
+    finally:
+        _close(win)
+    win = _window()
+    try:
+        prop = win._properties_editor
+        assert prop is not None and win.tray in prop.docks()
+    finally:
+        _close(win)
+
+
+def test_a_saved_choice_that_closes_every_tray_falls_back_to_the_defaults(
+        _profiles_clean):
+    """Settings already written by that bug heal: the area shows the
+    default panels again, and the choice saved is repaired."""
+    st = _profiles_clean
+    win = _window()
+    names = [d.objectName() for d in win._sidebar_docks()]
+    _close(win)
+    st.setValue("ui/hidden_trays", names)
+    win = _window()
+    try:
+        win.set_layout_mode("areas")
+        prop = win._properties_editor
+        assert win.tray in prop.docks() and win.layers_dock in prop.docks()
+        assert "tray_properties" not in (st.value("ui/hidden_trays", []) or [])
+        assert "tray_bim" in (st.value("ui/hidden_trays", []) or [])
+    finally:
+        _close(win)
+
+
+def test_a_workspace_profile_applied_in_areas_fills_the_properties_area(
+        _profiles_clean):
+    st = _profiles_clean
+    st.setValue(MODE_KEY, "areas")
+    win = _window()
+    try:
+        win.workspace_profiles.apply("cad")
+        _pump()
+        prop = win._properties_editor
+        assert prop.count() > 0 and win.tray in prop.docks()
+        assert not [d for d in win._sidebar_docks() if not d.isHidden()]
+        win.workspace_profiles.apply("original")
+        _pump()
+        assert prop.count() > 0
+        assert "tray_properties" not in (st.value("ui/hidden_trays", []) or [])
+    finally:
+        _close(win)

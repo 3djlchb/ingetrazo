@@ -3028,6 +3028,57 @@ class MainWindow(QMainWindow):
         st.setValue("ui/hidden_trays", sorted(hidden))
         self._mark_trays_known(st, [dock.objectName()])
 
+    # ---- 3djlchb: the trays while the Properties area holds them ---------
+    def _area_hidden_tray_names(self) -> set:
+        """The trays the Properties area leaves out: the user's choice, but
+        never every one of them. A choice that closes them all was written
+        by the workspace profiles while each dock was hidden in the areas
+        layout (its panel lent to the area), and the Properties area came
+        up empty at every start after: it falls back to the defaults, and
+        that is saved."""
+        st = QSettings()
+        hidden = self._hidden_tray_names(st)
+        names = {d.objectName() for d in self._sidebar_docks()}
+        if names and names <= hidden:
+            hidden = (hidden - names) | (
+                (set(self.DEFAULT_HIDDEN_TRAYS)
+                 | set(getattr(self, "_start_hidden", ()))) & names)
+            st.setValue("ui/hidden_trays", sorted(hidden))
+        return hidden
+
+    def sidebar_hidden_names(self) -> list:
+        """The trays closed now, by name, as Window ▸ Panels sees them. In
+        the areas layout every dock is hidden — its panel is a tab of the
+        Properties area — so closed there means not among those tabs."""
+        docks = self._sidebar_docks()
+        if getattr(self, "area_manager", None) is None:
+            return [d.objectName() for d in docks if d.isHidden()]
+        prop = getattr(self, "_properties_editor", None)
+        if prop is None:                  # no Properties area: choice kept
+            return sorted(self._hidden_tray_names(QSettings()))
+        lent = set(prop.docks())
+        return [d.objectName() for d in docks if d not in lent]
+
+    def settle_trays_in_areas(self) -> None:
+        """After the docks were shown and hidden for the classic window (a
+        workspace profile applied): in the areas layout the ones shown
+        become the Properties area's tabs, and no dock stays beside the
+        areas. A profile that shows none gets the default ones."""
+        if getattr(self, "area_manager", None) is None:
+            return
+        docks = self._sidebar_docks()
+        shown = [d for d in docks if not d.isHidden()]
+        if docks and not shown:
+            shown = [d for d in docks
+                     if d.objectName() not in self.DEFAULT_HIDDEN_TRAYS]
+        prop = getattr(self, "_properties_editor", None)
+        for d in docks:
+            if prop is not None:
+                prop.set_shown(d, d in shown)
+            d.hide()
+        if prop is not None and self.tray in prop.docks():
+            prop.setCurrentWidget(prop._lent[self.tray])
+
     @staticmethod
     def _mark_trays_known(st, names) -> None:
         """Seen: a panel that asked to start hidden has had its first
